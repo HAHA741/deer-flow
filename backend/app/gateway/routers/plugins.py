@@ -9,6 +9,7 @@ from types import MappingProxyType
 
 from deerflow_extension_api.auth import resolve_principal
 from fastapi import APIRouter, HTTPException, Request, Response
+from starlette.requests import ClientDisconnect
 
 from app.gateway.deps import require_admin_user
 from deerflow.extensions import get_runtime_diagnostics
@@ -196,10 +197,13 @@ async def invoke_plugin_action(request: Request, namespace: str, action_name: st
 
     await authorize_plugin_action_for_request(request, namespace=namespace, action_name=action_name)
     body = bytearray()
-    async for chunk in request.stream():
-        body.extend(chunk)
-        if len(body) > 256 * 1024:
-            raise HTTPException(413, "Plugin action input exceeds 256 KiB.")
+    try:
+        async for chunk in request.stream():
+            body.extend(chunk)
+            if len(body) > 256 * 1024:
+                raise HTTPException(413, "Plugin action input exceeds 256 KiB.")
+    except ClientDisconnect:
+        return Response(status_code=204)
     try:
         payload = json.loads(body)
         if not isinstance(payload, dict):

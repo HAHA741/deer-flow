@@ -21,7 +21,9 @@ export function PluginPage({
   const { locale, t } = useI18n();
   const page = pluginPages(query.data ?? []).find(
     ({ contribution, surface }) =>
-      contribution.namespace === namespace && surface.id === surfaceId,
+      contribution.namespace === namespace &&
+      surface.id === surfaceId &&
+      surface.slot === "page",
   );
   const title = page
     ? pluginPageTitle(page.surface, locale)

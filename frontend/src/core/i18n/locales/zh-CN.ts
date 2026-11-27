@@ -1145,6 +1145,7 @@ export const zhCN: Translations = {
       createdInChat: "在对话中创建",
       openChat: "打开对话",
       contextFresh: "每次运行都会新建对话",
+      contextReport: "成功生成的日报可在运行历史查看",
       contextReuse: "在已有对话中运行",
       copyTaskId: "复制任务 ID",
       copied: "已复制",
@@ -1289,6 +1290,7 @@ export const zhCN: Translations = {
       resumedNoTime: "已恢复",
       deleted: "任务已删除",
       trialStarted: "试运行已开始",
+      trialCompleted: "试运行已完成",
       trialQueued: "试运行已排队，有空闲时会开始",
       alreadyQueued: "已有一次运行在排队，因此没有再添加试运行",
     },
@@ -1617,7 +1619,6 @@ export const zhCN: Translations = {
     startConversation: "开始新的对话以查看消息",
     branchCreated: "已创建分叉对话",
     branchFailed: "创建分叉对话失败。",
-    streamReplayGap: "部分实时更新已过期，已从持久化状态恢复对话。",
     streamServerError: (status) =>
       `服务暂时不可用（HTTP ${status}），请稍后重试。`,
     outlineLabel: "对话章节",

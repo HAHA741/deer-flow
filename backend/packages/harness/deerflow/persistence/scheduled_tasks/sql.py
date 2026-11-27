@@ -14,7 +14,15 @@ from deerflow.persistence.run.model import RunRow
 from deerflow.persistence.scheduled_task_runs.finalization import FinalizationObserver, automatic_runs_used, end_condition_reached, finalize_occurrence, finish_task_at_end_condition, is_host_pause_marker, utc
 from deerflow.persistence.scheduled_task_runs.model import ScheduledTaskRunRow
 from deerflow.persistence.scheduled_task_runs.projection import account_launch, can_project
-from deerflow.persistence.scheduled_tasks.model import ACTIVE_RUN_STATUSES, LIVE_TASK_STATUSES, ONCE_TASK_STATUS_BY_RUN_STATUS, TERMINAL_RUN_STATUSES, TERMINAL_TASK_STATUSES, ScheduledTaskRow
+from deerflow.persistence.scheduled_tasks.model import (
+    ACTIVE_RUN_STATUSES,
+    LIVE_TASK_STATUSES,
+    ONCE_TASK_STATUS_BY_RUN_STATUS,
+    TERMINAL_RUN_STATUSES,
+    TERMINAL_TASK_STATUSES,
+    ScheduledTaskDraftRow,
+    ScheduledTaskRow,
+)
 from deerflow.runtime.events.terminal import RecoveryTerminalPublisher, RecoveryTerminalTarget
 from deerflow.scheduler.host_notes import RUN_ERROR_END_REACHED, RUN_ERROR_INTERRUPTED
 from deerflow.utils.goal_objective import normalize_goal_objective
@@ -134,6 +142,28 @@ class ScheduledTaskRepository:
         if int(count or 0) >= 20:
             raise ScheduledTaskQuotaExceeded()
 
+    async def save_extension_draft(self, draft_id: str, owner_id: str, definition: dict, expires_at: datetime) -> dict:
+        async with self._sf() as session:
+            await self._serialize_owner_quota(session, owner_id)
+            row = await session.get(ScheduledTaskDraftRow, draft_id)
+            if row is None:
+                row = ScheduledTaskDraftRow(
+                    id=draft_id,
+                    owner_id=owner_id,
+                    definition=definition,
+                    expires_at=expires_at,
+                )
+                session.add(row)
+                await session.flush()
+            result = row.to_dict()
+            await session.commit()
+            return result
+
+    async def get_extension_draft(self, draft_id: str, *, user_id: str) -> dict | None:
+        async with self._sf() as session:
+            row = await session.get(ScheduledTaskDraftRow, draft_id)
+            return row.to_dict() if row and row.owner_id == user_id else None
+
     async def create(
         self,
         *,
@@ -155,6 +185,8 @@ class ScheduledTaskRepository:
         standing_notes: list[str] | None = None,
         stop_condition: str | None = None,
         notification_group_connection_id: str | None = None,
+        extension_task: dict | None = None,
+        extension_draft_id: str | None = None,
     ) -> dict[str, Any]:
         if goal_objective is not None:
             normalize_goal_objective(goal_objective)
@@ -182,6 +214,7 @@ class ScheduledTaskRepository:
             prompt=prompt,
             schedule_type=schedule_type,
             schedule_spec=schedule_spec,
+            extension_task=extension_task,
             timezone=timezone,
             next_run_at=next_run_at,
             created_at=now,
@@ -190,6 +223,18 @@ class ScheduledTaskRepository:
         async with self._sf() as session:
             if origin_thread_id is not None:
                 await self._serialize_owner_quota(session, user_id)
+                if extension_draft_id is not None:
+                    draft = await session.get(ScheduledTaskDraftRow, extension_draft_id, with_for_update=True)
+                    if draft is None or draft.owner_id != user_id:
+                        raise ValueError("draft_not_found")
+                    if draft.confirmed_task_id is not None:
+                        previous = await session.get(ScheduledTaskRow, draft.confirmed_task_id)
+                        if previous is None:
+                            raise ValueError("draft_task_deleted")
+                        return self._row_to_dict(previous)
+                    if utc(draft.expires_at) <= now or draft.definition.get("extension_task") != extension_task:
+                        raise ValueError("draft_expired")
+                    draft.confirmed_task_id = task_id
                 await self._check_owner_quota(session, user_id)
             session.add(row)
             await session.commit()

@@ -1995,3 +1995,48 @@ def test_feishu_leading_mention_before_chat_keeps_mention():
         mock_make_inbound.assert_called_once()
         assert mock_make_inbound.call_args[1]["msg_type"].value == "chat"
         assert mock_make_inbound.call_args[1]["text"] == "@_user_1 please summarise this"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("text", ["/new", "@_user_1 /new"])
+async def test_feishu_open_group_new_rebinds_only_the_senders_conversation(tmp_path, monkeypatch, text):
+    from app.channels.manager import BOUND_IDENTITY_REQUIRED_MESSAGE, ChannelManager
+
+    monkeypatch.delenv("DEER_FLOW_AUTH_DISABLED", raising=False)
+    bus = MessageBus()
+    channel = FeishuChannel(bus, {"app_id": "test", "app_secret": "test", "open_group_chat": True})
+    scheduled = MagicMock()
+    monkeypatch.setattr(channel, "_schedule_prepare_inbound", scheduled)
+    store = JsonChannelStore(tmp_path / "bindings.json")
+    manager = ChannelManager(bus, store=store, require_bound_identity=True)
+    client = MagicMock()
+    client.threads.create = AsyncMock(return_value={"thread_id": "alice-new"})
+    manager._client = client
+    await store.set_thread_id("feishu", "chat_1", "alice-old", topic_id="feishu-member:user_1")
+    await store.set_thread_id("feishu", "chat_1", "bob-old", topic_id="feishu-member:user_2")
+    responses = []
+
+    async def capture(message):
+        responses.append(message)
+
+    bus.subscribe_outbound(capture)
+    event = _make_text_event(text)
+    event.event.message.chat_type = "group"
+    event.event.message.mentions = [] if text == "/new" else [object()]
+    channel._on_message(event)
+    inbound = scheduled.call_args.args[1]
+    await manager._dispatch_message(inbound)
+
+    assert responses[-1].text == "New conversation started."
+    assert responses[-1].owner_user_id.startswith("feishu-group-")
+    assert await store.get_thread_id("feishu", "chat_1", topic_id="feishu-member:user_1") == "alice-new"
+    assert await store.get_thread_id("feishu", "chat_1", topic_id="feishu-member:user_2") == "bob-old"
+    client.threads.create.assert_awaited_once()
+
+    for rejected_text, chat_type in (("@_user_1 /bootstrap", "group"), ("/new", "p2p")):
+        event = _make_text_event(rejected_text)
+        event.event.message.chat_type = chat_type
+        channel._on_message(event)
+        await manager._dispatch_message(scheduled.call_args.args[1])
+        assert responses[-1].text == BOUND_IDENTITY_REQUIRED_MESSAGE
+    client.threads.create.assert_awaited_once()

@@ -34,6 +34,7 @@ import type {
 } from "@/core/scheduled-tasks/types";
 import { cn } from "@/lib/utils";
 
+import { ExtensionReport } from "./extension-schedule";
 import { fill, taskChatPath } from "./shared";
 
 /** "Run 3", "Trial run", or "Scheduled run" for a scheduled row that never launched. */
@@ -115,7 +116,8 @@ export function RunRow({
   const { t, locale } = useI18n();
   const st = t.scheduledTasks;
   const goal = describeGoalOutcome(run);
-  const runError = goal ? null : describeRunError(run);
+  const reportFailed = run.business_date && run.status === "failed";
+  const runError = goal || reportFailed ? null : describeRunError(run);
   const { icon: Icon, className: iconClass } = runIcon(run, goal);
 
   // One readable line: the agent's own summary first (it follows the user's
@@ -124,6 +126,7 @@ export function RunRow({
   const line =
     summary ??
     goalReason(goal, t) ??
+    (reportFailed ? st.runStatus.failed : null) ??
     (runError ? st.runErrors[runError.key] : null) ??
     (isActiveRun(run)
       ? // A queued occurrence is waiting for an execution slot (global or
@@ -142,7 +145,7 @@ export function RunRow({
     ? run.goal_verdict.reason.trim()
     : null;
   const continuations = run.goal_verdict?.continuations ?? 0;
-  const time = formatTaskTime(run.scheduled_for, {
+  const time = formatTaskTime(run.planned_at ?? run.scheduled_for, {
     timeZone,
     locale,
     labels: st.time,
@@ -210,6 +213,13 @@ export function RunRow({
             {line}
           </p>
         )}
+        {run.business_date && !run.report && (
+          <p className="text-muted-foreground text-xs">
+            {run.business_date}
+            {run.error ? ` · ${run.error}` : ""}
+          </p>
+        )}
+        <ExtensionReport run={run} />
         {requestedScheduleStop(run) && (
           <p
             className="text-xs text-sky-700 dark:text-sky-400"

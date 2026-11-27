@@ -1,0 +1,36 @@
+:host { color: var(--foreground); font: inherit; }
+main { max-width: 72rem; margin: auto; padding: clamp(1rem, 4vw, 2.75rem); }
+header, .connection, .search { display: flex; flex-wrap: wrap; align-items: center; gap: .8rem; }
+header { margin-bottom: 1.25rem; }
+h1 { margin: 0; font-size: 1.65rem; font-weight: 650; }
+h2 { margin: 0 0 .8rem; font-size: 1.2rem; }
+p { margin: .45rem 0; }
+.source { border: 1px solid var(--border, GrayText); padding: .2rem .55rem; border-radius: .4rem; font-size: .875rem; }
+.connection, form, section[aria-label="销量分析"]:not(:empty) {
+  padding: 1rem; margin-bottom: 1rem; border: 1px solid var(--border, GrayText); border-radius: var(--radius, .625rem);
+}
+.connection { justify-content: space-between; }
+.search { align-items: end; }
+.fields { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 12rem), 1fr)); gap: .85rem; margin: 1rem 0; }
+label { display: grid; gap: .35rem; font-size: .9rem; }
+input, select, button {
+  font: inherit; color: inherit; background: var(--background, Canvas);
+  border: 1px solid var(--input, GrayText); border-radius: .5rem; padding: .42rem .6rem;
+}
+button { cursor: pointer; }
+button:disabled { cursor: wait; opacity: .6; }
+.assistant-link { color: var(--muted-foreground, GrayText); font-size: .875rem; text-underline-offset: .2em; }
+.assistant-link:hover { color: inherit; }
+header a { color: inherit; text-underline-offset: .2em; }
+.primary { background: var(--primary, ButtonText); color: var(--primary-foreground, ButtonFace); }
+.status:empty, .search-status:empty { display: none; }
+.summary { margin-bottom: .8rem; }
+.total { display: flex; align-items: baseline; gap: .7rem; }
+.total strong { font-size: 1.65rem; font-variant-numeric: tabular-nums; }
+.table-scroll { overflow-x: auto; }
+.report-section { margin: 1.5rem 0; }
+.report-section table { font-variant-numeric: tabular-nums; }
+table { border-collapse: collapse; width: 100%; text-align: left; }
+th, td { padding: .55rem .45rem; border-bottom: 1px solid var(--border, GrayText); }
+th:last-child, td:last-child { text-align: right; }
+table + button, .table-scroll + button { margin-top: .65rem; }

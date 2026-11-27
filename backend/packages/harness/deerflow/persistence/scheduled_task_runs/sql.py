@@ -11,9 +11,17 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from sqlalchemy.orm import aliased
 
+from deerflow.persistence.notification_deliveries.model import NotificationDeliveryRow
 from deerflow.persistence.run import RunRepository
 from deerflow.persistence.run.model import RunRow
-from deerflow.persistence.scheduled_task_runs.finalization import FinalizationObserver, end_condition_reached, finalize_occurrence, finish_task_at_end_condition, is_host_pause_marker
+from deerflow.persistence.scheduled_task_runs.finalization import (
+    FinalizationObserver,
+    end_condition_reached,
+    finalize_occurrence,
+    finish_task_at_end_condition,
+    is_host_pause_marker,
+    utc,
+)
 from deerflow.persistence.scheduled_task_runs.model import ScheduledTaskRunRow
 from deerflow.persistence.scheduled_task_runs.projection import account_launch, can_project, once_run_still_scheduled, pause_unschedulable
 from deerflow.persistence.scheduled_tasks.model import (
@@ -265,12 +273,15 @@ class ScheduledTaskRunRepository:
         expected_task_updated_at: datetime | str | None = None,
         expected_task_lease_owner: str | None = None,
         release_task_lease_status: str | None = None,
+        extension_execution: dict | None = None,
+        next_extension_run_at: datetime | None = None,
     ) -> dict[str, Any]:
         row = ScheduledTaskRunRow(
             id=run_record_id,
             task_id=task_id,
             thread_id=thread_id,
             scheduled_for=scheduled_for,
+            extension_execution=extension_execution,
             trigger=trigger,
             status=status,
             launch_accounted=False,
@@ -298,7 +309,13 @@ class ScheduledTaskRunRepository:
                 if trigger == "scheduled" and await end_condition_reached(session, task, now=scheduled_for):
                     # The row being admitted is never persisted, so this is an
                     # idle finish (no occurrence anchor).
-                    await finish_task_at_end_condition(session, task, occurrence=None, now=scheduled_for, observer=self._finalization_observer)
+                    await finish_task_at_end_condition(
+                        session,
+                        task,
+                        occurrence=None,
+                        now=scheduled_for,
+                        observer=self._finalization_observer,
+                    )
                     await session.commit()
                     raise ScheduledTaskAdmissionRejected(task_id, reason="ended")
                 active_status = await session.scalar(
@@ -327,6 +344,8 @@ class ScheduledTaskRunRepository:
             session.add(row)
             if coordinate_with_task and task is not None and release_task_lease_status is not None:
                 task.status = release_task_lease_status
+                if next_extension_run_at is not None:
+                    task.next_run_at = next_extension_run_at
                 task.lease_owner = None
                 task.lease_expires_at = None
                 task.updated_at = datetime.now(UTC)
@@ -337,11 +356,64 @@ class ScheduledTaskRunRepository:
                 # A primary-key/sequence conflict is not necessarily an active
                 # slot conflict. Preserve the database error unless an active
                 # occurrence actually exists after rollback.
-                if status in ACTIVE_RUN_STATUSES and await session.scalar(select(ScheduledTaskRunRow.id).where(ScheduledTaskRunRow.task_id == task_id, ScheduledTaskRunRow.status.in_(ACTIVE_RUN_STATUSES)).limit(1)):
+                if status in ACTIVE_RUN_STATUSES and await session.scalar(
+                    select(ScheduledTaskRunRow.id)
+                    .where(
+                        ScheduledTaskRunRow.task_id == task_id,
+                        ScheduledTaskRunRow.status.in_(ACTIVE_RUN_STATUSES),
+                    )
+                    .limit(1)
+                ):
                     raise ActiveScheduledRunConflict(task_id) from None
                 raise
             await session.refresh(row)
             return self._row_to_dict(row)
+
+    async def complete_extension_run(
+        self,
+        task_id: str,
+        occurrence_id: str,
+        *,
+        lease_owner: str,
+        attempt: int,
+        result: dict | None,
+        error: str | None,
+        now: datetime,
+    ) -> bool:
+        async with self._sf() as session:
+            task = await self._lock_task(session, task_id)
+            row = await session.get(ScheduledTaskRunRow, occurrence_id, with_for_update=True)
+            dialect = session.get_bind().dialect.name
+            clock = func.clock_timestamp() if dialect == "postgresql" else func.current_timestamp()
+            now = max(now, utc(await session.scalar(select(clock))))
+            if (
+                task is None
+                or row is None
+                or row.task_id != task_id
+                or row.extension_execution is None
+                or row.status != "launching"
+                or row.lease_owner != lease_owner
+                or row.attempt_count != attempt
+                or row.lease_expires_at is None
+                or utc(row.lease_expires_at) <= now
+            ):
+                return False
+            row.business_result = result
+            row.started_at = row.started_at or now
+            task.last_run_at = row.started_at
+            task.run_count += 1
+            await finalize_occurrence(
+                session,
+                task,
+                row,
+                status="failed" if error else "success",
+                error=error,
+                finished_at=now,
+                run_id=None,
+                observer=self._finalization_observer,
+            )
+            await session.commit()
+            return True
 
     async def request_stop(self, task_run_id: str, *, task_id: str, run_id: str, user_id: str) -> bool:
         async with self._sf() as session:
@@ -440,6 +512,16 @@ class ScheduledTaskRunRepository:
         async with self._sf() as session:
             value = (await session.execute(stmt)).scalar()
         return int(value) if value is not None else None
+
+    async def delivery_states(self, task_id: str, *, user_id: str, occurrence_ids: list[str], event: str) -> dict:
+        stmt = select(NotificationDeliveryRow.task_run_id, NotificationDeliveryRow.status).where(
+            NotificationDeliveryRow.task_id == task_id,
+            NotificationDeliveryRow.owner_user_id == user_id,
+            NotificationDeliveryRow.task_run_id.in_(occurrence_ids),
+            NotificationDeliveryRow.event == event,
+        )
+        async with self._sf() as session:
+            return dict((await session.execute(stmt)).tuples().all())
 
     async def task_ids_for_thread(self, thread_id: str, *, user_id: str) -> list[str]:
         """Ids of the owner's tasks that ran an occurrence in this conversation."""

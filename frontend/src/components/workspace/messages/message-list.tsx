@@ -28,6 +28,7 @@ import {
 } from "@/components/ai-elements/conversation";
 import { Button } from "@/components/ui/button";
 import { KnowledgeSourcesProvider } from "@/components/workspace/citations/knowledge-source";
+import { ExtensionScheduleCard } from "@/components/workspace/scheduled-tasks/extension-schedule";
 import {
   areStringArraysEqual,
   collectThreadArtifactPaths,
@@ -1632,6 +1633,12 @@ export function MessageList({
                   );
                 }
                 return withRunDuration(group, groupIndex, null);
+              } else if (group.type === "assistant:scheduled-draft") {
+                return withRunDuration(
+                  group,
+                  groupIndex,
+                  <ExtensionScheduleCard draft={group.scheduleDraft} />,
+                );
               } else if (group.type === "assistant:scheduled-task") {
                 return withRunDuration(
                   group,

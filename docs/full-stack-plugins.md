@@ -70,6 +70,24 @@ Tool names are namespace-derived and collision-checked. Tool inputs are bounded 
 inputs up to 256 KiB and have a 30-second timeout. Cancellation does not guarantee
 rollback of external effects or already-running worker-thread operations.
 
+### Daily scheduled tasks
+
+An enabled `PluginContribution` can register a `ScheduledTaskType` with a
+unique name, a timezone and asynchronous preparation and execution handlers.
+The host lends the namespace-bound `ToolContext.prepare_scheduled_task` handle
+to an authenticated interactive scheduler grant. Use it to prepare a draft
+from typed parameters and a daily `HH:MM` time. The draft requires a separate
+browser confirmation. The model tool may present its reference using the
+`scheduled_extension_draft` artifact.
+
+The host dispatches the registered operation using a frozen owner, Agent,
+occurrence and planned time. Execution returns a `ScheduledTaskResult` with
+a structured snapshot and bounded notification text. The snapshot includes a
+title, the supplied business date, label-value fields, table columns and table
+rows. Native run history reads the committed snapshot. The host commits an
+eligible Feishu private delivery intent with the result and checks notification
+eligibility again before sending. Manual trials remain visible in run history.
+
 ### Structured tool artifacts
 
 Existing model tools return JSON-encoded content. To return separate structured
@@ -101,6 +119,12 @@ non-JSON values and oversize output use the normal sanitized tool-error path.
 The default `response_format="content"` preserves existing JSON encoding,
 including tuple/list results. The structured mode requires a typed result rather
 than a bare tuple; an older host cannot silently JSON-encode that carrier.
+
+To attach a text file to an IM reply, pass
+`download=PluginTextDownload(filename, text)` to `PluginToolResult`. The host
+writes a UTF-8 `.md` or `.txt` file of up to 64 KiB under the current thread's
+outputs directory. The channel uses its existing attachment delivery path.
+The tool's text result is still available if the download cannot be written.
 
 Use the matching host and extension-api 0.2.6 or newer, and declare that API floor
 through the existing extension decorator and package requirement. Artifacts can
@@ -151,6 +175,13 @@ allow credentialed CORS from the frontend, as for other host API calls.
 A page surface declares `id`, `slot: "page"`, `title`, `mount(root, context)` and
 optional `navigation: { label, labelZh?, icon? }`. The host generates the URL
 `/workspace/extensions/{namespace}/{id}` and mounts only that registered page.
+An installed surface with `slot: "conversation"` instead opens the native new
+conversation at `/workspace/extensions/{namespace}/{id}/chats/new`. Its
+mounted controls sit above the native conversation. They can fill an editable
+draft with `context.setConversationDraft(text)` and enable submission after
+initialization with `context.setConversationReady(true)`. The host handles
+message submission, streaming and conversation history. Filling a draft never
+submits it.
 `mount` runs synchronously and returns an object `{ dispose }`, whose `dispose()` is called on unmount. The context includes locale,
 public settings, an abort signal and a namespace-bound `callBackend` helper.
 The optional `openConversation(threadId)` host helper reads current conversation
@@ -320,6 +351,8 @@ after the action has been resolved — so an unknown action stays a 404 — and
 256 KiB input budget or reach the handler. A denial is
 `403 {"detail": "Plugin action not permitted for your role."}`; `fail_closed`
 (see below) decides whether a provider failure denies or proceeds.
+When the client disconnects while sending the body, the Gateway stops reading
+the request before invoking the action handler.
 
 The built-in RBAC provider reads these from `authorization.provider.config.roles`
 as `plugin_actions` and `plugin_management`. A role with no policy for a

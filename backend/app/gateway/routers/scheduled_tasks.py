@@ -8,10 +8,11 @@ from typing import Any
 from zoneinfo import ZoneInfo
 
 from fastapi import APIRouter, HTTPException, Query, Request
-from pydantic import AwareDatetime, BaseModel, Field
+from pydantic import AwareDatetime, BaseModel, ConfigDict, Field
 
 from app.channels.capabilities import supports_proactive_group_notifications
 from app.channels.notification_groups import is_notification_group
+from app.gateway.auth_disabled import AUTH_SOURCE_SESSION
 from app.gateway.authz import require_permission
 from app.gateway.deps import (
     get_config,
@@ -25,8 +26,10 @@ from app.gateway.deps import (
 )
 from app.gateway.scheduled_task_errors import active_occurrence_error, active_occurrence_message, repository_error, scheduler_error
 from app.gateway.scheduled_task_validation import prepare_resume_updates, validate_scheduled_task_create, validate_scheduled_task_update
+from app.scheduler.extension_tasks import BUSINESS_EVENT, daily_schedule, draft_view
 from app.scheduler.service import TASK_CHANGED_ERROR
 from deerflow.config.agents_config import AGENT_NAME_PATTERN, load_agent_config
+from deerflow.persistence.scheduled_task_runs.finalization import utc
 from deerflow.persistence.scheduled_tasks import ActiveScheduledTaskMutationConflict, ScheduledTaskQuotaExceeded
 from deerflow.persistence.scheduled_tasks.model import ScheduledTaskRunStatus
 from deerflow.scheduler.host_notes import RUN_ERROR_DELETED_WHILE_QUEUED, RUN_ERROR_PAUSED_WHILE_QUEUED
@@ -37,6 +40,7 @@ from deerflow.scheduler.schedules import (
     normalize_cron_expression,
     validate_timezone,
 )
+from deerflow.utils.file_io import await_drained
 from deerflow.utils.thread_id import ThreadId
 
 logger = logging.getLogger(__name__)
@@ -103,12 +107,30 @@ async def _with_run_state(repo, tasks: list[dict[str, Any]]) -> list[dict[str, A
     ids = [task["id"] for task in tasks]
     used = await repo.automatic_runs_used_for(ids)
     active = await repo.active_run_status_for(ids)
-    return [{**task, "automatic_runs_used": used.get(task["id"], 0), "active_run_status": active.get(task["id"])} for task in tasks]
+    return [
+        {
+            **_public_task(task),
+            "automatic_runs_used": used.get(task["id"], 0),
+            "active_run_status": active.get(task["id"]),
+        }
+        for task in tasks
+    ]
+
+
+def _public_task(task):
+    public = {key: value for key, value in task.items() if key != "extension_task"}
+    if definition := task.get("extension_task"):
+        public["extension_type"] = definition["type"]
+    return public
 
 
 async def _task_response(repo, task: dict[str, Any]) -> dict[str, Any]:
     used = await repo.automatic_runs_used_for([task["id"]])
-    return {**task, "automatic_runs_used": used.get(task["id"], 0), "active_run_status": await repo.get_active_run_status(task["id"])}
+    return {
+        **_public_task(task),
+        "automatic_runs_used": used.get(task["id"], 0),
+        "active_run_status": await repo.get_active_run_status(task["id"]),
+    }
 
 
 async def _validate_notification_group(request: Request, connection_id: str | None, *, user_id: str) -> str | None:
@@ -304,6 +326,96 @@ async def get_scheduled_task(task_id: str, request: Request):
     return await _task_response(repo, task)
 
 
+class ExtensionDraftConfirmation(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    version: int = Field(ge=1, le=1, strict=True)
+
+
+async def _extension_draft(request: Request, draft_id: str):
+    user = await get_optional_user_from_request(request)
+    if user is None or getattr(request.state, "auth_source", None) != AUTH_SOURCE_SESSION:
+        raise _authentication_required()
+    repo = get_scheduled_task_repo(request)
+    draft = await repo.get_extension_draft(draft_id, user_id=str(user.id))
+    if draft is None:
+        raise scheduler_error(404, "draft_not_found", "Scheduled task draft not found")
+    if draft["confirmed_task_id"] is None and utc(draft["expires_at"]) <= datetime.now(UTC):
+        raise scheduler_error(
+            410,
+            "draft_expired",
+            "Open the originating conversation and create a new draft",
+        )
+    return repo, draft, str(user.id)
+
+
+@router.get("/scheduled-tasks/drafts/{draft_id}")
+@require_permission("threads", "read")
+async def get_extension_schedule_draft(draft_id: str, request: Request):
+    _, draft, _ = await _extension_draft(request, draft_id)
+    return draft_view(draft)
+
+
+@router.post("/scheduled-tasks/drafts/{draft_id}/confirm")
+@require_permission("threads", "write")
+@require_permission("runs", "create")
+async def confirm_extension_schedule_draft(draft_id: str, request: Request, body: ExtensionDraftConfirmation):
+    repo, draft, user_id = await _extension_draft(request, draft_id)
+    if draft["confirmed_task_id"] is not None:
+        existing = await repo.get(draft["confirmed_task_id"], user_id=user_id)
+        if existing is None:
+            raise _task_not_found()
+        return await _task_response(repo, existing)
+    service = get_scheduled_task_service(request)
+    if not service.is_running:
+        raise scheduler_error(409, "scheduler_not_running", "The scheduler is not running")
+    definition = draft["definition"]
+    extension = definition["extension_task"]
+    origin = definition["origin_thread_id"]
+    if not await get_thread_store(request).check_access(origin, user_id, require_existing=True):
+        raise scheduler_error(404, "conversation_not_found", "Originating conversation not found")
+    assistant_id = await resolve_scheduled_task_assistant_id(definition["assistant_id"], user_id=user_id)
+    task_type = service.extension_type(extension["namespace"], extension["type"])
+    if task_type is None or task_type.timezone != definition["timezone"]:
+        raise scheduler_error(409, "extension_unavailable", "The scheduled task extension is unavailable")
+    try:
+        async with asyncio.timeout(15):
+            validated = await task_type.prepare(user_id, extension["parameters"])
+    except (ValueError, TimeoutError) as exc:
+        raise scheduler_error(409, "draft_invalid", "The draft parameters can no longer be verified") from exc
+    if validated["parameters"] != extension["parameters"]:
+        raise scheduler_error(409, "draft_invalid", "The draft parameters have changed")
+    spec = daily_schedule(definition["clock"])
+    zone = definition["timezone"]
+    try:
+        created = await await_drained(
+            repo.create(
+                task_id=f"task-{draft_id}",
+                user_id=user_id,
+                thread_id=None,
+                origin_thread_id=origin,
+                context_mode="fresh_thread_per_run",
+                assistant_id=assistant_id,
+                title=definition["title"],
+                prompt=definition["title"],
+                schedule_type="cron",
+                schedule_spec=spec,
+                timezone=zone,
+                next_run_at=compute_next_run_at("cron", spec, zone, now=datetime.now(UTC)),
+                extension_task=extension,
+                extension_draft_id=draft_id,
+            )
+        )
+    except ValueError as exc:
+        if str(exc) == "draft_expired":
+            raise scheduler_error(
+                410,
+                "draft_expired",
+                "Open the originating conversation and create a new draft",
+            ) from exc
+        raise repository_error(exc) from exc
+    return await _task_response(repo, created)
+
+
 @router.patch("/scheduled-tasks/{task_id}")
 @require_permission("threads", "write")
 @require_permission("runs", "create")
@@ -325,6 +437,15 @@ async def update_scheduled_task(task_id: str, request: Request, body: ScheduledT
     await _ensure_task_mutable(existing, repo)
     used = (await repo.automatic_runs_used_for([task_id])).get(task_id, 0)
     fields = body.model_dump(exclude_unset=True)
+    if existing.get("extension_task") and set(await request.json()) - {
+        "title",
+        "schedule_spec",
+    }:
+        raise scheduler_error(
+            422,
+            "SCHEDULE_FIELD_NOT_EDITABLE",
+            "Only the title and daily time can be edited",
+        )
     # Group destination edits are independent of schedule/goal lifecycle rules.
     fields.pop("notification_group_connection_id", None)
     # Only a reused conversation needs the thread store (access check).
@@ -488,7 +609,29 @@ async def list_scheduled_task_runs(
     task = await task_repo.get(task_id, user_id=str(user.id))
     if task is None:
         raise _task_not_found()
-    return await run_repo.list_by_task(task_id, limit=limit, offset=offset, status=status)
+    rows = await run_repo.list_by_task(task_id, limit=limit, offset=offset, status=status)
+    report_ids = [row["id"] for row in rows if row.get("business_result")]
+    delivery = (
+        await run_repo.delivery_states(
+            task_id,
+            user_id=str(user.id),
+            occurrence_ids=report_ids,
+            event=BUSINESS_EVENT,
+        )
+        if report_ids
+        else {}
+    )
+    return [_public_run(row, delivery.get(row["id"])) for row in rows]
+
+
+def _public_run(row, delivery):
+    view = {key: value for key, value in row.items() if key not in {"extension_execution", "business_result"}}
+    if execution := row.get("extension_execution"):
+        view.update(planned_at=execution["planned_at"], business_date=execution["business_date"])
+    if result := row.get("business_result"):
+        view["report"] = {**result["snapshot"], "id": result["report_id"]}
+        view["delivery"] = delivery
+    return view
 
 
 @router.get("/threads/{thread_id}/scheduled-tasks")

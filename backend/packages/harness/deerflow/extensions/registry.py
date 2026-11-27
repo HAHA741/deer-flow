@@ -125,6 +125,18 @@ class ExtensionRegistry(ExtensionRegistryContract):
                 raise ValueError("Model tools require unique names, descriptions and async handlers")
             validate_schema(tool.input_schema, tool=True)
             tool_names.add(tool.name)
+        task_names = set()
+        for task in contribution.scheduled_tasks:
+            if (
+                not re.fullmatch(r"[a-z][a-z0-9_]{0,63}", task.name)
+                or task.name in task_names
+                or not isinstance(task.timezone, str)
+                or not task.timezone
+                or not inspect.iscoroutinefunction(task.prepare)
+                or not inspect.iscoroutinefunction(task.execute)
+            ):
+                raise ValueError("Scheduled task types require unique names, a timezone and async handlers")
+            task_names.add(task.name)
         names = set()
         for action in contribution.backend:
             if not re.fullmatch(r"[a-z][a-z0-9_-]{0,63}", action.name) or action.name in names or not inspect.iscoroutinefunction(action.handler):

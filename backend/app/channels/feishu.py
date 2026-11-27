@@ -17,7 +17,7 @@ from dataclasses import dataclass, field
 from typing import Any, Literal, TypeVar
 
 from app.channels.base import Channel, ChannelStopTimeout, ChannelUnavailable, abort_connection_transport, shutdown_private_loop
-from app.channels.commands import is_known_channel_command, strip_leading_mentions
+from app.channels.commands import is_known_channel_command, is_new_conversation_command, strip_leading_mentions
 from app.channels.connection_identity import attach_connection_identity, lookup_thread_id
 from app.channels.feishu_card_interaction import (
     ClarificationCardRequest,
@@ -160,6 +160,7 @@ _LONE_SURROGATE = re.compile("[\ud800-\udfff]")
 
 # A markdown image marker, rewritten for the card so Feishu never sees one.
 _MARKDOWN_IMAGE = re.compile(r"!\[(?P<alt>[^\]]*)\]\((?P<target>[^)\s]*)[^)]*\)")
+_WORKSPACE_LINK_WITHOUT_HOST = re.compile(r"\[(?P<label>[^\]\n]+)\]\((?:https?://)?/workspace(?:[/?#][^\s)]*)?\)", re.IGNORECASE)
 _FENCED_CODE = re.compile(r"(?ms)^[ \t]*(?P<fence>`{3,}|~{3,})[^\n]*\n.*?^[ \t]*(?P=fence)[ \t]*$")
 # Both delimiters are complete backtick runs of the same length.
 _INLINE_CODE_SPAN = re.compile(r"(?<!`)(?P<ticks>`+)(?!`)[^\n]*?(?<!`)(?P=ticks)(?!`)")
@@ -190,16 +191,18 @@ def _card_markdown(text: str) -> str:
     form the card renders. Code stays literal: a fenced block renders as code
     there, and rewriting what it shows would misreport the answer.
     """
-    if "![" not in text:
+    if "![" not in text and "/workspace" not in text:
         return text
 
-    def as_link(chunk: str) -> str:
-        return _MARKDOWN_IMAGE.sub(lambda match: f"[{match.group('alt')}]({match.group('target')})", chunk)
+    def rewrite(chunk: str) -> str:
+        chunk = _MARKDOWN_IMAGE.sub(lambda match: f"[{match.group('alt')}]({match.group('target')})", chunk)
+        # Feishu cannot resolve links against the DeerFlow web browser's origin.
+        return _WORKSPACE_LINK_WITHOUT_HOST.sub(lambda match: match.group("label"), chunk)
 
     out: list[str] = []
     cursor = 0
     for fenced in _FENCED_CODE.finditer(text):
-        out.append(_rewrite_outside_inline_code(text[cursor : fenced.start()], as_link))
+        out.append(_rewrite_outside_inline_code(text[cursor : fenced.start()], rewrite))
         out.append(fenced.group(0))
         cursor = fenced.end()
 
@@ -208,7 +211,7 @@ def _card_markdown(text: str) -> str:
     # end; that content is code too, so what follows the opener stays literal.
     open_fence = _UNCLOSED_FENCE.search(tail)
     literal_from = open_fence.start() if open_fence else len(tail)
-    out.append(_rewrite_outside_inline_code(tail[:literal_from], as_link))
+    out.append(_rewrite_outside_inline_code(tail[:literal_from], rewrite))
     out.append(tail[literal_from:])
     return "".join(out)
 
@@ -315,6 +318,7 @@ class FeishuChannel(Channel):
         - ``app_id``: Feishu app ID.
         - ``app_secret``: Feishu app secret.
         - ``verification_token``: (optional) Event verification token.
+        - ``open_group_chat``: Enable ordinary group chat for every member.
 
     The channel uses WebSocket long-connection mode so no public IP is required.
 
@@ -1366,7 +1370,7 @@ class FeishuChannel(Channel):
         chunk wrote them.
         """
         store = self.config.get("channel_store")
-        if store is None or not msg.thread_id:
+        if store is None or not msg.thread_id or msg.metadata.get("open_group_chat") is True:
             return
 
         topic_id = self._non_empty_str(msg.metadata.get("topic_id"))
@@ -1841,6 +1845,8 @@ class FeishuChannel(Channel):
                 "user_id": parsed.sender_id,
                 RESOLVED_FROM_PENDING_CLARIFICATION_METADATA_KEY: routing.from_pending,
             }
+            if self._is_open_group_chat(parsed):
+                metadata["open_group_chat"] = True
             if source_preview:
                 metadata[SOURCE_PREVIEW_METADATA_KEY] = source_preview
             if parsed.post_file_count:
@@ -2040,7 +2046,8 @@ class FeishuChannel(Channel):
         """Kick off Feishu side effects without delaying inbound dispatch."""
         try:
             clarification_card_id = inbound.metadata.pop(_PENDING_CARD_METADATA_KEY, None)
-            inbound = await self._attach_connection_identity(inbound)
+            if inbound.metadata.get("open_group_chat") is not True:
+                inbound = await self._attach_connection_identity(inbound)
             if self._card_interaction_enabled and not clarification_card_id and inbound.msg_type == InboundMessageType.CHAT:
                 # Ordinary answers retire only the current thread's buttons;
                 # older cards cannot redirect a fresh /new conversation.
@@ -2276,6 +2283,12 @@ class FeishuChannel(Channel):
             elif parsed.post_file_count:
                 parsed.text = _append_post_file_placeholders(text, parsed.post_file_count)
 
+            if self._is_open_group_chat(parsed):
+                if parsed.msg_type == InboundMessageType.CHAT and not getattr(event.event.message, "mentions", None):
+                    return
+                self._dispatch_inbound(parsed, _Routing(f"feishu-member:{sender_id}", False, False))
+                return
+
             # topic_id determines which LangGraph thread the message maps to.
             # P2P chats: topic_id=None so all messages share one thread (like Telegram DMs).
             # But check stored mappings first for backward compatibility with pre-upgrade P2P threads.
@@ -2310,3 +2323,8 @@ class FeishuChannel(Channel):
             self._dispatch_inbound(parsed, outcome, reservation=attempt.reservation)
         except Exception:
             logger.exception("[Feishu] error processing message")
+
+    def _is_open_group_chat(self, parsed: _ParsedMessage) -> bool:
+        if self.config.get("open_group_chat") is not True or parsed.chat_type != "group" or not (parsed.chat_id and parsed.sender_id):
+            return False
+        return parsed.msg_type == InboundMessageType.CHAT or (parsed.msg_type == InboundMessageType.COMMAND and is_new_conversation_command(parsed.text))

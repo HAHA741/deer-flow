@@ -11,6 +11,7 @@ import {
   EmptyState,
   NewTaskButton,
 } from "@/components/workspace/scheduled-tasks/empty-state";
+import { ExtensionDraftPanel } from "@/components/workspace/scheduled-tasks/extension-schedule";
 import { SchedulerStateNotice } from "@/components/workspace/scheduled-tasks/scheduler-state-notice";
 import {
   fill,
@@ -56,6 +57,7 @@ export default function ScheduledTasksPage() {
   const searchParams = useSearchParams();
   const threadId = searchParams.get("thread_id");
   const taskIdParam = searchParams.get("task_id");
+  const draftId = searchParams.get("draft");
   const feature = useScheduledTasksFeature();
   const createBlocked = !feature.running;
   // Until /api/features answers, show what an enabled tool shows (as the chat
@@ -176,6 +178,16 @@ export default function ScheduledTasksPage() {
       <WorkspaceHeader />
       <WorkspaceBody>
         <div className="mx-auto flex w-full max-w-6xl min-w-0 flex-col gap-4 px-4 py-5 sm:px-6">
+          {draftId && (
+            <ExtensionDraftPanel
+              key={draftId}
+              draftId={draftId}
+              onClose={() => replaceQuery(null)}
+              onCreated={(taskId) =>
+                replaceQuery(taskId, { keepThread: false })
+              }
+            />
+          )}
           <div className="flex flex-wrap items-start justify-between gap-3">
             <div className="flex min-w-0 flex-col gap-1">
               <h1 className="text-2xl font-semibold">

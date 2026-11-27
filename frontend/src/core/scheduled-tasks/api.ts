@@ -20,6 +20,49 @@ function taskUrl(taskId: string, suffix = ""): string {
 
 const JSON_HEADERS = { "Content-Type": "application/json" };
 
+export type ScheduledExtensionDraft = {
+  draft_id: string;
+  version: number;
+  title: string;
+  daily_time: string;
+  timezone: string;
+  assistant_id: string;
+  delivery: "feishu_private" | "web";
+  task_id: string | null;
+};
+
+export async function fetchScheduledExtensionDraft(
+  draftId: string,
+  signal?: AbortSignal,
+): Promise<ScheduledExtensionDraft> {
+  const response = await fetch(
+    scheduledTasksUrl(`/drafts/${encodeURIComponent(draftId)}`),
+    { signal },
+  );
+  if (!response.ok)
+    await throwGatewayApiError(response, "Unable to load the schedule draft");
+  return response.json();
+}
+
+export async function confirmScheduledExtensionDraft(
+  draft: ScheduledExtensionDraft,
+): Promise<ScheduledTask> {
+  const response = await fetch(
+    scheduledTasksUrl(`/drafts/${encodeURIComponent(draft.draft_id)}/confirm`),
+    {
+      method: "POST",
+      headers: JSON_HEADERS,
+      body: JSON.stringify({ version: draft.version }),
+    },
+  );
+  if (!response.ok)
+    await throwGatewayApiError(
+      response,
+      "Unable to confirm the schedule draft",
+    );
+  return response.json();
+}
+
 // Every failure goes through `throwGatewayApiError`, which throws a
 // `GatewayApiError` carrying the coded `detail` (see core/api/errors.ts and
 // core/scheduled-tasks/errors.ts for the localized copy).

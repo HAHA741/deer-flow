@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, rs } from "@rstest/core";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import {
+  act,
   cleanup,
   fireEvent,
   render,
@@ -15,6 +16,8 @@ const mocks = rs.hoisted(() => ({
   replace: rs.fn(),
   fetchTasks: rs.fn(),
   fetchThreadTasks: rs.fn(),
+  fetchDraft: rs.fn(),
+  confirmDraft: rs.fn(),
   feature: {
     available: true,
     running: true,
@@ -53,6 +56,9 @@ rs.mock("@/components/workspace/workspace-container", () => ({
 rs.mock("@/core/features/hooks", () => ({
   useScheduledTasksFeature: () => mocks.feature,
 }));
+rs.mock("@/core/auth/AuthProvider", () => ({
+  useAuth: () => ({ user: { id: "alice" } }),
+}));
 rs.mock("@/core/models/hooks", () => ({
   useModels: () => ({ models: [], tokenUsageEnabled: false }),
 }));
@@ -60,6 +66,8 @@ rs.mock("@/core/scheduled-tasks/api", () => ({
   fetchScheduledTasks: mocks.fetchTasks,
   fetchThreadScheduledTasks: mocks.fetchThreadTasks,
   fetchScheduledTaskRuns: async () => [],
+  fetchScheduledExtensionDraft: mocks.fetchDraft,
+  confirmScheduledExtensionDraft: mocks.confirmDraft,
   pauseScheduledTask: rs.fn(),
   resumeScheduledTask: rs.fn(),
   triggerScheduledTask: rs.fn(),
@@ -139,10 +147,102 @@ afterEach(() => {
   mocks.replace.mockReset();
   mocks.fetchTasks.mockReset();
   mocks.fetchThreadTasks.mockReset();
+  mocks.fetchDraft.mockReset();
+  mocks.confirmDraft.mockReset();
   document.cookie = "locale=; max-age=0; path=/";
 });
 
 describe("ScheduledTasksPage", () => {
+  it("loads an extension draft on entry and waits for an explicit confirmation", async () => {
+    const draft = {
+      draft_id: "a".repeat(48),
+      version: 1,
+      title: "Cod SKU report",
+      assistant_id: "shop-agent",
+      daily_time: "09:00",
+      timezone: "Asia/Shanghai",
+      delivery: "feishu_private",
+      task_id: null,
+    };
+    mocks.search = `draft=${draft.draft_id}`;
+    mocks.fetchTasks.mockResolvedValue([]);
+    mocks.fetchDraft.mockResolvedValue(draft);
+    mocks.confirmDraft.mockResolvedValue(
+      task({ extension_type: "sku_daily_report" }),
+    );
+    renderPage();
+    const panel = await screen.findByRole("region", { name: "Schedule draft" });
+    await within(panel).findByText("Cod SKU report");
+    expect(panel.textContent).toContain("09:00 Asia/Shanghai");
+    expect(panel.textContent).toContain("Feishu direct message");
+    expect(mocks.fetchDraft).toHaveBeenCalledWith(
+      draft.draft_id,
+      expect.any(AbortSignal),
+    );
+    expect(mocks.confirmDraft).not.toHaveBeenCalled();
+    fireEvent.click(
+      within(panel).getByRole("button", { name: "Confirm schedule" }),
+    );
+    await waitFor(() =>
+      expect(mocks.replace).toHaveBeenCalledWith(
+        "/workspace/scheduled-tasks?task_id=task-a",
+        { scroll: false },
+      ),
+    );
+    expect(mocks.confirmDraft).toHaveBeenCalledTimes(1);
+    expect(mocks.confirmDraft.mock.calls[0]?.[0]).toEqual(draft);
+  });
+
+  it("keeps the confirmed task when the original list request resolves late", async () => {
+    const draftId = "b".repeat(48);
+    const created = task({
+      title: "New SKU report",
+      extension_type: "sku_daily_report",
+    });
+    let resolveOldList: (value: ScheduledTask[]) => void = () => undefined;
+    mocks.search = `draft=${draftId}`;
+    mocks.fetchTasks
+      .mockImplementationOnce(
+        () =>
+          new Promise<ScheduledTask[]>((resolve) => {
+            resolveOldList = resolve;
+          }),
+      )
+      .mockResolvedValue([created, BETA]);
+    mocks.fetchDraft.mockResolvedValue({
+      draft_id: draftId,
+      version: 1,
+      title: created.title,
+      task_id: null,
+      daily_time: "09:00",
+      timezone: "Asia/Shanghai",
+      assistant_id: "shop-agent",
+      delivery: "web",
+    });
+    mocks.confirmDraft.mockResolvedValue(created);
+    const client = renderPage();
+    const confirm = await screen.findByRole("button", {
+      name: "Confirm schedule",
+    });
+    await waitFor(() =>
+      expect((confirm as HTMLButtonElement).disabled).toBe(false),
+    );
+    fireEvent.click(confirm);
+    await waitFor(() =>
+      expect(mocks.replace).toHaveBeenCalledWith(
+        "/workspace/scheduled-tasks?task_id=task-a",
+        { scroll: false },
+      ),
+    );
+    await waitFor(() =>
+      expect(client.getQueryData(["scheduled-tasks"])).toEqual([created, BETA]),
+    );
+    await act(async () => {
+      resolveOldList([]);
+    });
+    expect(client.getQueryData(["scheduled-tasks"])).toEqual([created, BETA]);
+  });
+
   it("keeps showing the task the user paused after it leaves the Active tab", async () => {
     mocks.fetchTasks.mockResolvedValue([ALPHA, BETA]);
     const client = renderPage();

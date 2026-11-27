@@ -1,8 +1,10 @@
 import type { AIMessage, Message } from "@langchain/langgraph-sdk";
 
 import {
+  parseExtensionDraftArtifact,
   parseScheduleToolResult,
   SCHEDULE_TASK_TOOL_NAME,
+  type ExtensionDraftCard,
   type ScheduleToolResult,
 } from "@/core/scheduled-tasks/tool-result";
 import type { ScheduledOrigin } from "@/core/scheduled-tasks/types";
@@ -48,6 +50,10 @@ interface AssistantScheduledTaskGroup extends GenericMessageGroup<"assistant:sch
   scheduleResult: ScheduleToolResult;
 }
 
+interface AssistantScheduleDraftGroup extends GenericMessageGroup<"assistant:scheduled-draft"> {
+  scheduleDraft: ExtensionDraftCard;
+}
+
 export type MessageGroup =
   | HumanMessageGroup
   | AssistantProcessingGroup
@@ -55,7 +61,8 @@ export type MessageGroup =
   | AssistantPresentFilesGroup
   | AssistantClarificationGroup
   | AssistantSubagentGroup
-  | AssistantScheduledTaskGroup;
+  | AssistantScheduledTaskGroup
+  | AssistantScheduleDraftGroup;
 
 /**
  * `additional_kwargs` key of a scheduled launch's human message. Pinned as
@@ -142,7 +149,10 @@ export function getMessageGroups(
   // of the same AI message may still arrive, so look past it.
   function lastOpenGroup() {
     let index = groups.length - 1;
-    while (groups[index]?.type === "assistant:scheduled-task") {
+    while (
+      groups[index]?.type === "assistant:scheduled-task" ||
+      groups[index]?.type === "assistant:scheduled-draft"
+    ) {
       index -= 1;
     }
     const last = groups[index];
@@ -179,6 +189,10 @@ export function getMessageGroups(
 
     if (message.type === "tool") {
       const scheduleResult = scheduleCardResultOf(message);
+      const draft =
+        message.name?.startsWith("ext_") && "artifact" in message
+          ? parseExtensionDraftArtifact(message.artifact)
+          : null;
       if (isClarificationToolMessage(message)) {
         // Add to the preceding processing group to preserve tool-call association,
         // then also open a standalone clarification group for prominent display.
@@ -187,6 +201,23 @@ export function getMessageGroups(
           id: message.id,
           type: "assistant:clarification",
           messages: [message],
+        });
+      } else if (draft) {
+        lastOpenGroup()?.messages.push(message);
+        for (let index = groups.length - 1; index >= 0; index -= 1) {
+          const group = groups[index]!;
+          if (group.type === "human") break;
+          if (
+            group.type === "assistant:scheduled-draft" &&
+            group.scheduleDraft.id === draft.id
+          )
+            groups.splice(index, 1);
+        }
+        groups.push({
+          id: message.id,
+          type: "assistant:scheduled-draft",
+          messages: [message],
+          scheduleDraft: draft,
         });
       } else if (scheduleResult) {
         // Same association rule as clarifications: the step stays in its

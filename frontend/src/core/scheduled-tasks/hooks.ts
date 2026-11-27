@@ -43,7 +43,7 @@ import {
 
 export { ACTIVE_POLL_MS, IDLE_POLL_MS } from "./polling";
 
-const SCHEDULED_TASKS_KEY = ["scheduled-tasks"] as const;
+export const SCHEDULED_TASKS_KEY = ["scheduled-tasks"] as const;
 
 /** List polling: fast while any task has an active run (a recurring task stays `enabled` while it runs). */
 export function scheduledTasksRefetchInterval(
@@ -274,7 +274,12 @@ export function useTriggerScheduledTask() {
   return useMutation({
     mutationFn: (taskId: string) => triggerScheduledTask(taskId),
     onSuccess: () => invalidateScheduledTasks(queryClient),
-    onError,
+    onError: (error) => {
+      if (error instanceof GatewayApiError && error.code === "trigger_failed") {
+        invalidateScheduledTasks(queryClient);
+      }
+      onError(error);
+    },
   });
 }
 

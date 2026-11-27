@@ -1054,6 +1054,7 @@ def _assemble_lead_agent(
     non_interactive = not interaction_policy.allows_clarification
     # The live host capability never comes from checkpoint-configurable data.
     runtime_context = config.get("context")
+    open_group_chat = isinstance(runtime_context, Mapping) and runtime_context.get("open_group_chat") is True
     scheduler_capability = runtime_context.get(SCHEDULER_CAPABILITY_CONTEXT_KEY) if isinstance(runtime_context, Mapping) else None
     if is_bootstrap or cfg.get("is_subagent") or not is_scheduler_capability(scheduler_capability) or scheduler_capability.mode != interaction_policy.mode.value:
         scheduler_capability = None
@@ -1067,13 +1068,13 @@ def _assemble_lead_agent(
             raise ValueError("Admitted MCP agent definition does not match this run")
     else:
         agent_config = load_agent_config(agent_name, user_id=resolved_user_id) if not is_bootstrap else None
-    memory_enabled = getattr(agent_config, "memory_enabled", True) is not False
+    memory_enabled = not open_group_chat and getattr(agent_config, "memory_enabled", True) is not False
     # Keep compatibility with lightweight AgentConfig-shaped objects used by
     # integrations that predate caller-level subagent restrictions.
     allowed_subagents = getattr(agent_config, "allowed_subagents", None) if agent_config is not None else None
     # The request switch may disable delegation, but it can never widen the
     # server-side custom-agent policy. An explicit empty list is a hard deny.
-    subagent_enabled = bool(requested_subagent_enabled and allowed_subagents != [])
+    subagent_enabled = not open_group_chat and bool(requested_subagent_enabled and allowed_subagents != [])
     config.setdefault("configurable", {})["subagent_enabled"] = subagent_enabled
     if isinstance(config.get("context"), dict):
         config["context"]["subagent_enabled"] = subagent_enabled
@@ -1224,6 +1225,37 @@ def _assemble_lead_agent(
         if not isinstance(existing, list):
             existing = list(existing)
         config["callbacks"] = [*existing, *tracing_callbacks]
+
+    if open_group_chat:
+        from deerflow.extensions import get_agent_build_extensions
+        from deerflow.extensions.plugin_tools import build_plugin_tools
+
+        tools = build_plugin_tools(get_agent_build_extensions(), groups=agent_config.tool_groups if agent_config else None, open_group_only=True)
+        tools, _ = apply_tool_authorization(tools, context=cfg, app_config=resolved_app_config)
+        chat_model = create_chat_model(name=model_name, thinking_enabled=thinking_enabled, reasoning_effort=reasoning_effort, app_config=resolved_app_config, attach_tracing=False, model_overrides=agent_model_overrides)
+        system_prompt = (
+            "You are a group chat assistant. Answer directly in the user's language. Use the available read-only tools for store queries and report only verified results. "
+            "Label mock data clearly. If a request is beyond your available tools, explain what is available."
+        )
+        graph = create_agent(model=chat_model, tools=tools, system_prompt=system_prompt, state_schema=get_thread_state_schema(mode), context_schema=dict)
+        return _complete_assembly(
+            config=config,
+            graph=graph,
+            namespace="deerflow",
+            agent_name=agent_name or "lead-agent",
+            requested_model=requested_model_name or agent_model_name,
+            effective_model=model_name,
+            model_config=model_config,
+            model_overrides=agent_model_overrides,
+            thinking_enabled=thinking_enabled,
+            reasoning_effort=reasoning_effort,
+            rendered_base_prompt=system_prompt,
+            tools=tools,
+            middlewares=[],
+            deferred_names=frozenset(),
+            enabled_skills=[],
+            effective_policies={"open_group_chat": True, "memory_enabled": False, "subagent_enabled": False},
+        )
 
     enabled_skills = _load_enabled_available_skills(
         available_skills,

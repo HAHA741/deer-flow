@@ -821,6 +821,7 @@ async def _gateway_lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
                     run_lease_grace_seconds=startup_config.run_ownership.grace_seconds,
                     connection_repo=notification_connection_repo,
                     notification_repo=scheduled_notification_repo,
+                    extensions=app.state.extensions,
                 )
                 app.state.scheduled_task_service = scheduled_task_service
                 if startup_config.scheduler.enabled:

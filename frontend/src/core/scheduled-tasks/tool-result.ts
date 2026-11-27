@@ -69,6 +69,28 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
+export type ExtensionDraftCard = { id: string; title: string; time: string };
+
+export function parseExtensionDraftArtifact(
+  artifact: unknown,
+): ExtensionDraftCard | null {
+  if (!isRecord(artifact)) return null;
+  const draft = artifact.scheduled_extension_draft;
+  if (!isRecord(draft)) return null;
+  const { id, title, time } = draft;
+  if (
+    typeof id !== "string" ||
+    !/^[a-f0-9]{48}$/.test(id) ||
+    typeof title !== "string" ||
+    !title ||
+    title.length > 255 ||
+    typeof time !== "string" ||
+    !/^(?:[01]\d|2[0-3]):[0-5]\d$/.test(time)
+  )
+    return null;
+  return { id, title, time };
+}
+
 function contentText(content: unknown): string | null {
   if (typeof content === "string") {
     return content;

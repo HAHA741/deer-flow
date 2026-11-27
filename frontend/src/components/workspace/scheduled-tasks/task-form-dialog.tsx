@@ -57,6 +57,7 @@ import { RECIPES, type Recipe } from "@/core/scheduled-tasks/recipes";
 import type { ScheduledTask } from "@/core/scheduled-tasks/types";
 import { cn } from "@/lib/utils";
 
+import { ExtensionScheduleEditor } from "./extension-schedule";
 import { NotificationGroupSelect } from "./notification-group";
 import { DEFAULT_ASSISTANT_ID, fill, isFrequentSchedule } from "./shared";
 
@@ -350,15 +351,29 @@ export function TaskFormDialog({
 }) {
   return (
     <Dialog open={request !== null} onOpenChange={onOpenChange}>
-      {request && (
-        <TaskForm
-          key={`${request.mode}:${request.task?.id ?? ""}`}
-          request={request}
-          toolEnabled={toolEnabled}
-          minIntervalSeconds={minIntervalSeconds}
-          onClose={() => onOpenChange(false)}
-          onSaved={onSaved}
-        />
+      {request?.mode === "edit" && request.task?.extension_type ? (
+        <DialogContent>
+          <DialogTitle>{request.task.title}</DialogTitle>
+          <ExtensionScheduleEditor
+            key={request.task.id}
+            task={request.task}
+            onSaved={(task) => {
+              onOpenChange(false);
+              onSaved?.(task, "edit");
+            }}
+          />
+        </DialogContent>
+      ) : (
+        request && (
+          <TaskForm
+            key={`${request.mode}:${request.task?.id ?? ""}`}
+            request={request}
+            toolEnabled={toolEnabled}
+            minIntervalSeconds={minIntervalSeconds}
+            onClose={() => onOpenChange(false)}
+            onSaved={onSaved}
+          />
+        )
       )}
     </Dialog>
   );

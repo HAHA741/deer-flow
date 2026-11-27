@@ -3312,6 +3312,7 @@ run_ownership:
 #     enabled: false
 #     app_id: $FEISHU_APP_ID
 #     app_secret: $FEISHU_APP_SECRET
+#     open_group_chat: false               # allow group members to ask without account binding
 #     # domain: https://open.feishu.cn       # China (default)
 #     # domain: https://open.larksuite.com   # International
 #     # card_interaction_enabled: false      # render option clarifications as clickable button

@@ -15,6 +15,7 @@ export type ScheduledTask = {
   context_mode: "fresh_thread_per_run" | "reuse_thread";
   assistant_id: string | null;
   title: string;
+  extension_type?: string;
   /** The user's task instructions exactly as stored; never contains the stop rule. */
   prompt: string;
   schedule_type: "once" | "cron" | "interval";
@@ -80,6 +81,16 @@ export type ScheduledTaskRun = {
   thread_id: string;
   run_id: string | null;
   scheduled_for: string;
+  planned_at?: string;
+  business_date?: string;
+  report?: {
+    id: string;
+    title: string;
+    fields: [string, string][];
+    columns: string[];
+    rows: string[][];
+  };
+  delivery?: string;
   trigger: "scheduled" | "manual";
   status:
     | "queued"
@@ -118,7 +129,7 @@ export type ThreadScheduledTask = ScheduledTask & {
 export type ScheduledTaskTriggerResult = {
   id: string;
   triggered: boolean;
-  outcome?: "launched" | "queued";
+  outcome?: "launched" | "queued" | "completed";
   /** True when a run was already waiting, so no trial was added. */
   existing?: boolean;
   thread_id?: string | null;

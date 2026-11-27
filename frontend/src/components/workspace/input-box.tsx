@@ -324,6 +324,7 @@ export function InputBox({
   context,
   extraHeader,
   isWelcomeMode,
+  showWelcomeSuggestions = true,
   threadId,
   draftThreadId = threadId,
   projectId,
@@ -366,6 +367,7 @@ export function InputBox({
    * decoupled from "the backend has created the thread" — see issue #2746.
    */
   isWelcomeMode?: boolean;
+  showWelcomeSuggestions?: boolean;
   threadId: string;
   draftThreadId?: string;
   projectId?: string | null;
@@ -3617,6 +3619,7 @@ export function InputBox({
       )}
 
       {isWelcomeMode &&
+        showWelcomeSuggestions &&
         searchParams.get("mode") !== "skill" &&
         !showCommandSuggestions &&
         !showMentions && (

@@ -4,7 +4,11 @@ import { useRouter } from "next/navigation";
 import { useEffect, useRef, useState } from "react";
 
 import { useAuth } from "@/core/auth/AuthProvider";
-import type { PluginSurface, SurfaceSlot } from "@/core/extensions/contracts";
+import type {
+  PluginSurface,
+  SurfaceContext,
+  SurfaceSlot,
+} from "@/core/extensions/contracts";
 import {
   useFrontendExtensions,
   useFrontendServices,
@@ -21,15 +25,22 @@ import {
 import { mountSurface } from "@/core/extensions/surfaces";
 import { useI18n } from "@/core/i18n/hooks";
 
+type ConversationControls = Pick<
+  SurfaceContext,
+  "setConversationDraft" | "setConversationReady"
+>;
+
 function Surface({
   entry,
   surface,
   threadId,
+  setConversationDraft,
+  setConversationReady,
 }: {
   entry: LoadedContribution;
   surface: PluginSurface;
   threadId?: string;
-}) {
+} & ConversationControls) {
   const ref = useRef<HTMLDivElement>(null);
   const router = useRouter();
   const { locale, t } = useI18n();
@@ -49,6 +60,8 @@ function Surface({
         locale,
         settings: entry.settings,
         threadId,
+        setConversationDraft,
+        setConversationReady,
         requestBackend: (path, options) =>
           requestExtensionRoute(
             path,
@@ -70,7 +83,16 @@ function Surface({
       abort.abort();
       cleanup();
     };
-  }, [entry, surface, locale, threadId, user?.id, router]);
+  }, [
+    entry,
+    surface,
+    locale,
+    threadId,
+    user?.id,
+    router,
+    setConversationDraft,
+    setConversationReady,
+  ]);
   return (
     <section aria-label={surface.title}>
       {failed && <p role="alert">{t.extensions.viewFailed}</p>}
@@ -84,12 +106,14 @@ export function PluginSurfaces({
   namespace,
   surfaceId,
   threadId,
+  setConversationDraft,
+  setConversationReady,
 }: {
   slot: SurfaceSlot;
   namespace?: string;
   surfaceId?: string;
   threadId?: string;
-}) {
+} & ConversationControls) {
   const query = useFrontendExtensions();
   const { user } = useAuth();
   return activeFrontendExtensions(query.data ?? [])
@@ -108,6 +132,8 @@ export function PluginSurfaces({
             entry={entry}
             surface={surface}
             threadId={threadId}
+            setConversationDraft={setConversationDraft}
+            setConversationReady={setConversationReady}
           />
         )),
     );

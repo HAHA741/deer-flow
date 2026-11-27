@@ -2516,7 +2516,6 @@ export function useThreadStream({
         tasksRef.current = {};
         setTasks({});
         invalidateStoppedThreadCaches(queryClient, threadIdRef.current, isMock);
-        toast.warning(t.conversation.streamReplayGap);
         return;
       }
 

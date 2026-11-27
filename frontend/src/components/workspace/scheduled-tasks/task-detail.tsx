@@ -341,6 +341,10 @@ export function TaskDetail({
         triggerGuard.current = false;
       },
       onSuccess: (result) => {
+        if (result.outcome === "completed") {
+          toast.success(st.feedback.trialCompleted);
+          return;
+        }
         if (result.outcome === "queued") {
           toast.info(
             result.existing
@@ -472,17 +476,19 @@ export function TaskDetail({
               </Button>
             </DropdownMenuTrigger>
             <DropdownMenuContent align="end">
-              <MenuItemWithReason
-                reason={blockReasonText(actions.duplicate.reason, t)}
-              >
-                <DropdownMenuItem
-                  disabled={actions.duplicate.disabled}
-                  onSelect={() => onDuplicate(task)}
+              {!task.extension_type && (
+                <MenuItemWithReason
+                  reason={blockReasonText(actions.duplicate.reason, t)}
                 >
-                  <CopyPlus aria-hidden />
-                  {st.actions.duplicate}
-                </DropdownMenuItem>
-              </MenuItemWithReason>
+                  <DropdownMenuItem
+                    disabled={actions.duplicate.disabled}
+                    onSelect={() => onDuplicate(task)}
+                  >
+                    <CopyPlus aria-hidden />
+                    {st.actions.duplicate}
+                  </DropdownMenuItem>
+                </MenuItemWithReason>
+              )}
               <DropdownMenuItem onSelect={copyTaskId}>
                 <Copy aria-hidden />
                 {st.detail.copyTaskId}
@@ -611,7 +617,9 @@ export function TaskDetail({
               {fill(st.detail.agentLine, { name: task.assistant_id ?? "" })}
             </span>
           )}
-          {task.context_mode === "reuse_thread" ? (
+          {task.extension_type ? (
+            <span>{st.detail.contextReport}</span>
+          ) : task.context_mode === "reuse_thread" ? (
             <span className="inline-flex gap-1">
               {st.detail.contextReuse}
               {task.thread_id && (

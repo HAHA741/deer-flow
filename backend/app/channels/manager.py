@@ -23,13 +23,14 @@ from typing import Any, NamedTuple
 from urllib.parse import quote, urlparse
 
 import httpx
+from deerflow_extension_api.plugins import PLUGIN_OUTPUT_FILE_KEY
 from fastapi import HTTPException
 from langgraph_sdk.errors import APIStatusError, ConflictError
 
 from app.channels import buzz_run_policy as _buzz_run_policy  # noqa: F401
 from app.channels import feishu_run_policy as _feishu_run_policy  # noqa: F401
 from app.channels.capabilities import CHANNEL_CAPABILITIES
-from app.channels.commands import KNOWN_CHANNEL_COMMANDS
+from app.channels.commands import KNOWN_CHANNEL_COMMANDS, is_new_conversation_command
 from app.channels.connection_identity import lookup_thread_id
 from app.channels.dedupe_store import InboundDedupeStore, MemoryInboundDedupeStore
 from app.channels.goal_status import goal_reply_text, goal_status_text, is_active_goal_state
@@ -69,8 +70,9 @@ from deerflow.skills.storage.skill_storage import SkillStorage
 from deerflow.trace_context import ensure_trace_context
 from deerflow.uploads.manager import apply_upload_sandbox_permits
 from deerflow.utils.file_io import await_drained
+from deerflow.utils.host_paths import extended_length_path
 from deerflow.utils.http_policy import control_plane_trust_env
-from deerflow.utils.messages import ORIGINAL_USER_CONTENT_KEY
+from deerflow.utils.messages import ORIGINAL_USER_CONTENT_KEY, strip_injected_user_message_id_suffix
 
 logger = logging.getLogger(__name__)
 
@@ -104,6 +106,9 @@ DEFAULT_RUN_CONTEXT: dict[str, Any] = {
 }
 STREAM_UPDATE_MIN_INTERVAL_SECONDS = 1.0
 STREAM_UPDATE_MIN_CHARS = 60  # flush immediately when this many chars accumulate
+FEISHU_STREAM_UPDATE_CHARS = 80
+STREAM_GAP_RECOVERY_TIMEOUT_SECONDS = 300
+STREAM_GAP_POLL_INTERVAL_SECONDS = 0.5
 # Stream modes requested from the runtime, and the SSE event names under which
 # the message-tuple stream may arrive: the embedded runtime (and LangGraph
 # Platform) deliver the requested "messages-tuple" mode as event "messages".
@@ -680,7 +685,7 @@ def _turn_of_message(values: Any, message_id: str, *, thread_id: str | None = No
     if not isinstance(values, dict) or not isinstance(messages := values.get("messages"), list):
         return None
     for index, message in enumerate(messages):
-        if isinstance(message, dict) and message.get("type") == "human" and message.get("id") == message_id:
+        if isinstance(message, dict) and message.get("type") == "human" and strip_injected_user_message_id_suffix(message.get("id")) == message_id:
             end = next(
                 (later for later in range(index + 1, len(messages)) if isinstance(messages[later], dict) and messages[later].get("type") == "human" and not _is_hidden_human_control_message(messages[later], thread_id=thread_id)),
                 len(messages),
@@ -1223,7 +1228,7 @@ def _extract_artifacts(result: dict | list, *, thread_id: str | None = None) -> 
     Instead of reading the full accumulated ``artifacts`` state (which contains
     all artifacts ever produced in the thread), this inspects the messages after
     the last human message and collects file paths from ``present_files`` tool
-    calls.  This ensures only newly-produced artifacts are returned.
+    calls and host-written plugin outputs.
     """
     if isinstance(result, list):
         messages = result
@@ -1241,7 +1246,11 @@ def _extract_artifacts(result: dict | list, *, thread_id: str | None = None) -> 
             if _is_hidden_human_control_message(msg, thread_id=thread_id):
                 continue
             break
-        # Look for AI messages with present_files tool calls
+        if msg.get("type") == "tool":
+            artifact = msg.get("artifact")
+            path = artifact.get(PLUGIN_OUTPUT_FILE_KEY) if isinstance(artifact, Mapping) else None
+            if isinstance(path, str):
+                artifacts.insert(0, path)
         if msg.get("type") == "ai":
             message_paths: list[str] = []
             for tc in msg.get("tool_calls", []):
@@ -1343,7 +1352,18 @@ def _auth_disabled_owner_user_id() -> str | None:
 
 
 def _effective_owner_user_id(msg: InboundMessage) -> str | None:
+    if _is_open_feishu_group_chat(msg):
+        # Scope the run and its files to this group and sender, even if the
+        # sender has an existing browser or private-channel account.
+        scope = hashlib.sha256(json.dumps([msg.chat_id, msg.user_id]).encode()).hexdigest()
+        return f"feishu-group-{scope}"
     return _auth_disabled_owner_user_id() or msg.owner_user_id
+
+
+def _is_open_feishu_group_chat(msg: InboundMessage) -> bool:
+    if msg.channel_name != "feishu" or msg.metadata.get("open_group_chat") is not True:
+        return False
+    return msg.msg_type == InboundMessageType.CHAT or (msg.msg_type == InboundMessageType.COMMAND and is_new_conversation_command(msg.text))
 
 
 def _apply_effective_owner(msg: InboundMessage) -> InboundMessage:
@@ -1473,8 +1493,12 @@ def _resolve_attachments(thread_id: str, artifacts: list[str], *, user_id: str |
             continue
         try:
             if not actual.is_file():
-                logger.warning("[Manager] artifact not found on disk: %s -> %s", virtual_path, actual)
-                continue
+                # Windows may need the extended namespace for a deep thread.
+                local_path = extended_length_path(actual)
+                if local_path == actual or local_path.resolve() != local_path or not local_path.is_file():
+                    logger.warning("[Manager] artifact not found on disk: %s -> %s", virtual_path, actual)
+                    continue
+                actual = local_path
             mime, _ = mimetypes.guess_type(str(actual))
             mime = mime or "application/octet-stream"
             attachments.append(
@@ -2266,6 +2290,9 @@ class ChannelManager:
             user_layer.get("context"),
             run_context_identity,
         )
+        run_context.pop("open_group_chat", None)
+        if _is_open_feishu_group_chat(msg):
+            run_context["open_group_chat"] = True
 
         # An explicit /model pin wins over every session-config layer. A
         # custom agent's ``model`` still loses to it in the agent factory
@@ -2836,6 +2863,8 @@ class ChannelManager:
         inbound message's asserted connection metadata.
         """
         if not self._require_bound_identity:
+            return None
+        if _is_open_feishu_group_chat(msg):
             return None
         # Webhook-authenticated channels (GitHub) opt out via
         # ChannelRunPolicy.requires_bound_identity=False. Authenticity is
@@ -3593,7 +3622,7 @@ class ChannelManager:
         await self.bus.publish_outbound(outbound)
 
     async def _admitted_turn(self, client, msg: InboundMessage, thread_id: str) -> dict[str, Any] | None:
-        """This message's turn from the thread's durable state, for a reused run.
+        """Read this message's turn from the thread's durable state.
 
         A reused run's ``/wait`` answer carries no state, and its replayed
         stream may be gone (``gap``). The keyed human message id locates the
@@ -3611,6 +3640,16 @@ class ChannelManager:
             logger.warning("[Manager] failed to read thread state for an admitted run: thread_id=%s", thread_id, exc_info=True)
             return None
         return _turn_of_message(state.get("values") if isinstance(state, dict) else None, message_id, thread_id=thread_id)
+
+    async def _wait_for_gap_run(self, client, msg: InboundMessage, thread_id: str, run_id: str) -> dict[str, Any]:
+        """Observe the admitted run until its final checkpoint is available."""
+        headers = _owner_headers(msg)
+        async with asyncio.timeout(STREAM_GAP_RECOVERY_TIMEOUT_SECONDS):
+            while True:
+                run = await client.runs.get(thread_id, run_id, headers=headers)
+                if run["status"] not in _LIVE_RUN_STATUSES:
+                    return run
+                await asyncio.sleep(STREAM_GAP_POLL_INTERVAL_SECONDS)
 
     async def _handle_streaming_chat(
         self,
@@ -3633,9 +3672,12 @@ class ChannelManager:
         last_published_text = ""
         last_published_len = 0
         last_publish_at = 0.0
+        batch_feishu_previews = msg.channel_name == "feishu"
+        pending_preview: OutboundMessage | None = None
+        preview_task: asyncio.Task[None] | None = None
         stream_error: BaseException | None = None
-        step_limit_text: str | None = None
-        replay_gap = False
+        terminal_notice: str | None = None
+        replay_gap: dict[str, Any] | None = None
         pin_recovery_text: str | None = None
         pinned_model_value = run_context.get("model_name")
         expected_pin = pinned_model_value.strip() if isinstance(pinned_model_value, str) and pinned_model_value.strip() else None
@@ -3651,6 +3693,12 @@ class ChannelManager:
         if request_headers := _run_request_headers(msg, idempotency_key):
             stream_kwargs["headers"] = request_headers
 
+        async def publish_pending_preview() -> None:
+            nonlocal pending_preview
+            while pending_preview is not None:
+                preview, pending_preview = pending_preview, None
+                await self.bus.publish_outbound(preview)
+
         _note_run_requested()
         try:
             async for chunk in client.runs.stream(
@@ -3662,6 +3710,7 @@ class ChannelManager:
                 _note_run_confirmed()
                 event = getattr(chunk, "event", "")
                 data = getattr(chunk, "data", None)
+                clarification_update = False
 
                 if event in MESSAGE_STREAM_EVENTS:
                     accumulated_text, current_message_id = _accumulate_stream_text(streamed_buffers, current_message_id, data)
@@ -3678,10 +3727,9 @@ class ChannelManager:
                     # The v1 SDK yields backend errors as frames, not exceptions.
                     # Keep draining the stream and use the existing failure path.
                     stream_error = _RunFailedFrame("Agent run failed.")
-                    step_limit_text = _step_limit_text(error_data)
+                    terminal_notice = _step_limit_text(error_data)
                 elif event == "gap":
-                    # A reused run whose events are no longer replayable.
-                    replay_gap = True
+                    replay_gap = _as_dict(data)
                 elif event == "values" and isinstance(data, (dict, list)):
                     last_values = data
                     # Clarification text is only in the values snapshot;
@@ -3690,31 +3738,40 @@ class ChannelManager:
                         clarification_text = _extract_response_text(data, thread_id=thread_id)
                         if clarification_text and clarification_text != latest_text:
                             latest_text = clarification_text
+                            clarification_update = True
 
                 if not latest_text or latest_text == last_published_text:
                     continue
 
                 now = time.monotonic()
-                new_chars = len(latest_text) - last_published_len
-                # OR logic: flush when interval elapsed OR enough chars accumulated
-                if last_published_text:
+                if batch_feishu_previews:
+                    start = last_published_len if latest_text.startswith(last_published_text) else 0
+                    has_paragraph_break = latest_text.find("\n\n", max(0, start - 1)) != -1
+                    if not clarification_update and not has_paragraph_break and len(latest_text) - start < FEISHU_STREAM_UPDATE_CHARS:
+                        continue
+                elif last_published_text:
+                    new_chars = len(latest_text) - last_published_len
                     if now - last_publish_at < STREAM_UPDATE_MIN_INTERVAL_SECONDS and new_chars < STREAM_UPDATE_MIN_CHARS:
                         continue
 
-                display_text = latest_text + " ▉"
-                await self.bus.publish_outbound(
-                    OutboundMessage(
-                        channel_name=msg.channel_name,
-                        chat_id=msg.chat_id,
-                        thread_id=thread_id,
-                        text=display_text,
-                        is_final=False,
-                        thread_ts=msg.thread_ts,
-                        connection_id=msg.connection_id,
-                        owner_user_id=msg.owner_user_id,
-                        metadata=_response_metadata(msg.metadata),
-                    )
+                preview = OutboundMessage(
+                    channel_name=msg.channel_name,
+                    chat_id=msg.chat_id,
+                    thread_id=thread_id,
+                    text=latest_text + " ▉",
+                    is_final=False,
+                    thread_ts=msg.thread_ts,
+                    connection_id=msg.connection_id,
+                    owner_user_id=msg.owner_user_id,
+                    metadata=_response_metadata(msg.metadata),
                 )
+                if batch_feishu_previews:
+                    # Retain one pending snapshot on this worker while its previous card update is in flight.
+                    pending_preview = preview
+                    if preview_task is None or preview_task.done():
+                        preview_task = asyncio.create_task(publish_pending_preview())
+                else:
+                    await self.bus.publish_outbound(preview)
                 last_published_text = latest_text
                 last_published_len = len(latest_text)
                 last_publish_at = now
@@ -3734,10 +3791,29 @@ class ChannelManager:
                 pin_recovery = await self._stale_pin_recovery(msg, exc, expected_pin=expected_pin, thread_id=thread_id)
                 pin_recovery_text = pin_recovery.text if pin_recovery else None
         finally:
+            # The final reply replaces pending progress and follows any active card update.
+            pending_preview = None
+            if preview_task is not None:
+                await preview_task
+            if replay_gap is not None and stream_error is None:
+                # A gap can arrive while the original run is still generating. Any streamed values are partial.
+                last_values = None
+                run_id = replay_gap.get("run_id")
+                try:
+                    if isinstance(run_id, str) and run_id:
+                        run = await self._wait_for_gap_run(client, msg, thread_id, run_id)
+                        if run["status"] == "error":
+                            stream_error = _RunFailedFrame("Agent run failed.")
+                            if run.get("stop_reason") == "recursion_capped":
+                                terminal_notice = "The run stopped at its step limit before finishing. Send a message to continue."
+                    last_values = await self._admitted_turn(client, msg, thread_id)
+                except Exception as exc:
+                    stream_error = exc
+                    logger.warning("[Manager] could not recover after a stream gap: thread_id=%s, error=%s", thread_id, type(exc).__name__)
+                if last_values is None and terminal_notice is None:
+                    terminal_notice = "The reply stream was interrupted. Open this conversation in DeerFlow to check the outcome."
             if stream_error is not None:
                 _note_run_error(stream_error)
-            if replay_gap and last_values is None and not latest_text and stream_error is None:
-                last_values = await self._admitted_turn(client, msg, thread_id)
             result = last_values if last_values is not None else {"messages": [{"type": "ai", "content": latest_text}]}
             response_text = _extract_response_text(result, thread_id=thread_id)
             pending_clarification = _has_current_turn_clarification(result)
@@ -3746,10 +3822,8 @@ class ChannelManager:
             # matches the upload bucket and we avoid re-running _safe_user_id_for_run
             # (and its possible filesystem touch) on the streaming-error path.
             response_text, attachments = await asyncio.to_thread(_prepare_artifact_delivery, thread_id, response_text, artifacts, user_id=storage_user_id)
-            if step_limit_text:
-                # The last text is mid-task narration: say the run stopped, in
-                # place of the generic failure, so the user knows to continue.
-                response_text = f"{response_text}\n\n{step_limit_text}" if response_text else step_limit_text
+            if terminal_notice:
+                response_text = f"{response_text}\n\n{terminal_notice}" if response_text else terminal_notice
 
             if not response_text:
                 if attachments:

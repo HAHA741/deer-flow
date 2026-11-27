@@ -182,6 +182,8 @@ Notes:
 - In Telegram groups, replying to a delivered bot response or attachment continues its DeerFlow conversation. Reply mappings survive restarts and stay scoped to the user's connection when one is bound. New, unrelated group messages still start separate conversations; private-chat routing is unchanged.
 - New Telegram final-reply sends use the bot API's rate-limit wait up to 60 seconds per retry. Missing, invalid, or shorter hints use the usual backoff. The "Working on it..." acknowledgment is best effort.
 - Feishu/Lark now queues rapid follow-up messages per mapped DeerFlow `thread_id` instead of immediately surfacing the generic busy reply, and topic replies keep a per-message card with a compact source-message preview across queued/running/final patches.
+- Feishu/Lark updates the reply card at paragraph breaks or after enough text accumulates. While a card update is in progress, DeerFlow keeps reading the answer and retains only the newest pending preview. The completed answer replaces any pending preview as soon as the active update finishes.
+- If the retained stream misses events while an IM reply is running, DeerFlow waits for that run to finish and reads the original message's reply from saved conversation state.
 - Streaming IM channels treat backend `error` events like transport failures and follow the same reply and retry path. The channel logs the error type and message for diagnosis.
 
 Set the corresponding API keys in your `.env` file:
@@ -233,6 +235,10 @@ DINGTALK_CLIENT_SECRET=your_client_secret
 4. Copy the App ID and App Secret. Set `FEISHU_APP_ID` and `FEISHU_APP_SECRET` in `.env` and enable the channel in `config.yaml`.
 5. The bot supports inbound text, image, and file messages. Inbound attachment downloads are limited to 20 MB per attachment. A reply longer than one card (about 8,000 CJK characters) continues in further cards, up to 10 per answer.
 6. _(Optional)_ Interactive clarification cards: set `card_interaction_enabled: true` under `channels.feishu` to let the agent's option-based clarifications render as clickable button cards, preserving any background context before the question. Then, in the developer console, open **Callback Configuration** (回调配置 — a separate tab from **Event Subscriptions**), subscribe to `card.action.trigger` in **Long Connection** mode, and publish a new app version. A click resolves the clarification exactly like typing the choice; only the user who triggered the clarification can operate its card. Button answers are saved in the conversation history, and subsequent clarifications continue in the same thread.
+
+Set `channels.feishu.open_group_chat: true` and restart the Gateway to allow every member of the bot's Feishu groups to ask questions without an account binding. Grant the Feishu event permission to receive group messages @mentioning the bot. Give each question in the group a bot mention. DeerFlow keeps a separate conversation per group and sender and offers only tools explicitly enabled for read-only group use. Private chat binding and other channels use the regular channel connection settings.
+
+To start a fresh conversation in an open group, @mention the bot and send `/new`. DeerFlow switches only the sender's conversation in that group.
 
 If the SDK repeatedly logs `CERTIFICATE_VERIFY_FAILED`, see [Feishu / Lark TLS troubleshooting](../../backend/docs/IM_CHANNEL_CONNECTIONS.md#feishu--lark-tls-troubleshooting) to check the Gateway's CA trust configuration.
 

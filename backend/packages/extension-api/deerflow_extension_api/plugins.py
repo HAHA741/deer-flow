@@ -15,6 +15,8 @@ from deerflow_extension_api.agent_runs import AgentRuns
 from deerflow_extension_api.auth import ExtensionPrincipal
 from deerflow_extension_api.settings import FrontendBinding, SettingsContribution, SettingsField, SettingValue
 
+PLUGIN_OUTPUT_FILE_KEY = "deerflow_output_file"
+
 
 @dataclass(frozen=True)
 class ActionContext:
@@ -42,14 +44,57 @@ class ToolContext(ActionContext):
     thread_id: str | None
     # Host-stamped execution identity, never supplied by tool arguments.
     run_id: str | None = field(default=None, kw_only=True)
+    open_group_chat: bool = field(default=False, kw_only=True)
+    channel_name: str | None = field(default=None, kw_only=True)
+    prepare_scheduled_task: Callable[[str, Mapping[str, Any], str], Awaitable[dict[str, Any]]] | None = field(default=None, kw_only=True)
+
+
+@dataclass(frozen=True)
+class ScheduledTaskContext:
+    """Frozen identity and clock for one admitted business occurrence."""
+
+    owner_id: str
+    assistant_id: str
+    occurrence_id: str
+    planned_at: str
+    business_date: str
+
+
+@dataclass(frozen=True)
+class ScheduledTaskResult:
+    snapshot: Mapping[str, Any]
+    notification: str
+
+
+class ScheduledTaskFailure(ValueError):
+    """A short business error safe to show in task history."""
+
+
+@dataclass(frozen=True)
+class ScheduledTaskType:
+    """A plugin-owned business operation on a host-owned daily schedule."""
+
+    name: str
+    timezone: str
+    prepare: Callable[[str, Mapping[str, Any]], Awaitable[dict[str, Any]]]
+    execute: Callable[[Mapping[str, Any], ScheduledTaskContext], Awaitable[ScheduledTaskResult]]
+
+
+@dataclass(frozen=True)
+class PluginTextDownload:
+    """UTF-8 text for the host to publish as a thread output file."""
+
+    filename: str
+    text: str
 
 
 @dataclass(frozen=True)
 class PluginToolResult:
-    """Model-visible text plus optional JSON artifact for an opted-in tool."""
+    """Model-visible text with optional structured metadata and a download."""
 
     content: str
     artifact: Mapping[str, Any] | None = None
+    download: PluginTextDownload | None = field(default=None, kw_only=True)
 
 
 @dataclass(frozen=True)
@@ -60,6 +105,7 @@ class ModelTool:
     handler: Callable[[Mapping[str, Any], ToolContext], Awaitable[Any]]
     group: str = "extensions"
     response_format: Literal["content", "content_and_artifact"] = field(default="content", kw_only=True)
+    open_group_read_only: bool = field(default=False, kw_only=True)
 
 
 @dataclass(frozen=True)
@@ -110,11 +156,13 @@ class PluginContribution:
     backend: tuple[BackendAction, ...] = ()
     api_version: int = 1
     tools: tuple[ModelTool, ...] = ()
+    scheduled_tasks: tuple[ScheduledTaskType, ...] = field(default=(), kw_only=True)
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "fields", tuple(self.fields))
         object.__setattr__(self, "backend", tuple(self.backend))
         object.__setattr__(self, "tools", tuple(self.tools))
+        object.__setattr__(self, "scheduled_tasks", tuple(self.scheduled_tasks))
 
     def settings_contribution(self) -> SettingsContribution:
         return SettingsContribution(

@@ -1,9 +1,104 @@
-import { mkdir } from "node:fs/promises";
+import { createHash } from "node:crypto";
+import { mkdir, readFile } from "node:fs/promises";
 import path from "node:path";
 
 import { expect, test } from "@playwright/test";
 
 import { mockLangGraphAPI } from "./utils/mock-api";
+
+test("Doudian opens a conversation and displays the linked weekly report", async ({
+  page,
+  context,
+  baseURL,
+}) => {
+  mockLangGraphAPI(page);
+  await context.addCookies([{ name: "locale", value: "zh-CN", url: baseURL! }]);
+  const assets = "../extensions/doudian/deerflow_extension_doudian/static";
+  const source = await readFile(path.join(assets, "index.mjs"), "utf8");
+  const css = await readFile(path.join(assets, "styles.css"), "utf8");
+  const revision = createHash("sha256").update(source).digest("hex");
+  const assetBase = `/api/plugins/doudian/assets/${revision}/static`;
+  const entry = `${assetBase}/index.mjs`;
+  await page.route("**/api/plugins", (route) =>
+    route.fulfill({
+      json: [
+        {
+          namespace: "doudian",
+          title: "抖店助手",
+          description: "",
+          module: "doudian.v1",
+          entry,
+          transport: "assets-v1",
+          backend_actions: [
+            "get_connection",
+            "begin_connection",
+            "check_connection",
+            "get_weekly_report_snapshot",
+          ],
+          settings: { enabled: true },
+        },
+      ],
+    }),
+  );
+  await page.route(`**${entry}`, (route) =>
+    route.fulfill({ body: source, contentType: "text/javascript" }),
+  );
+  await page.route(`**${assetBase}/styles.css`, (route) =>
+    route.fulfill({ body: css, contentType: "text/css" }),
+  );
+  const actions: string[] = [];
+  const reportId = "50d46da11b504da7a4060a696c002b42";
+  await page.route("**/api/plugins/doudian/actions/*", (route) => {
+    const action = new URL(route.request().url()).pathname.split("/").at(-1)!;
+    actions.push(action);
+    if (action === "get_weekly_report_snapshot") {
+      expect(route.request().postDataJSON()).toEqual({ report_id: reportId });
+      return route.fulfill({
+        json: {
+          status: "ready",
+          title: "商品销量周报",
+          period: { start_date: "2026-11-20", end_date: "2026-11-26" },
+          scope: { type: "all", products: [] },
+          markdown: "# 商品销量周报\n共支付 631 件。",
+          sections: [
+            { title: "统计口径", paragraphs: ["全店支付件数：631 件"] },
+            { title: "每日支付件数", columns: ["支付日", "件数"], rows: [["2026-11-26", 90]] },
+          ],
+        },
+      });
+    }
+    if (action === "begin_connection")
+      return route.fulfill({ json: { source: "mock" } });
+    const connected = action === "check_connection";
+    return route.fulfill({
+      json: {
+        status: connected ? "connected" : "disconnected",
+        source: "mock",
+        shop_name: connected ? "鳕鱼片模拟店铺" : null,
+      },
+    });
+  });
+
+  await page.goto("/workspace/extensions/doudian/assistant/chats/new");
+  await expect
+    .poll(() => actions.slice(-3))
+    .toEqual(["get_connection", "begin_connection", "check_connection"]);
+  await expect(
+    page.getByRole("heading", { name: "抖店助手", exact: true }),
+  ).toHaveCount(1);
+  const surface = page.getByRole("region", { name: "抖店助手", exact: true });
+  await expect(surface.getByRole("button")).toHaveCount(0);
+  await expect(surface.getByRole("link")).toHaveCount(1);
+  await expect(surface.getByRole("link", { name: "数据明细" })).toHaveAttribute(
+    "href",
+    "/workspace/extensions/doudian/overview",
+  );
+  await page.goto(`/workspace/extensions/doudian/overview?weekly=2026-11-26&report_id=${reportId}`);
+  await expect(page.getByRole("heading", { name: "商品销量周报" })).toBeVisible();
+  await expect(page.getByText("全店支付件数：631 件")).toBeVisible();
+  await expect(page.getByRole("cell", { name: "90", exact: true })).toBeVisible();
+  expect(actions.slice(3)).toEqual(["get_weekly_report_snapshot"]);
+});
 
 for (const plugin of [
   {

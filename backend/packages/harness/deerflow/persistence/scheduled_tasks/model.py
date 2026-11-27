@@ -30,6 +30,7 @@ class ScheduledTaskRow(Base):
     prompt: Mapped[str] = mapped_column(Text)
     schedule_type: Mapped[str] = mapped_column(String(16))
     schedule_spec: Mapped[dict] = mapped_column(JSON, default=dict)
+    extension_task: Mapped[dict | None] = mapped_column(JSON, nullable=True)
     timezone: Mapped[str] = mapped_column(String(64))
     status: Mapped[str] = mapped_column(String(16), default="enabled", index=True)
     overlap_policy: Mapped[str] = mapped_column(String(16), default="enqueue")
@@ -51,6 +52,16 @@ class ScheduledTaskRow(Base):
         default=lambda: datetime.now(UTC),
         onupdate=lambda: datetime.now(UTC),
     )
+
+
+class ScheduledTaskDraftRow(Base):
+    __tablename__ = "scheduled_task_drafts"
+
+    id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    owner_id: Mapped[str] = mapped_column(String(64), index=True)
+    definition: Mapped[dict] = mapped_column(JSON)
+    expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    confirmed_task_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
 
 
 class ScheduledTaskRunStatus(StrEnum):

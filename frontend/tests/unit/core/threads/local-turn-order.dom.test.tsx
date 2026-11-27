@@ -3,6 +3,7 @@ import { afterEach, beforeEach, expect, rs, test } from "@rstest/core";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { act, renderHook } from "@testing-library/react";
 import { createElement, type ReactNode } from "react";
+import { toast } from "sonner";
 
 import { I18nContext } from "@/core/i18n/context";
 import { enUS } from "@/core/i18n/locales/en-US";
@@ -168,6 +169,7 @@ beforeEach(() => {
 });
 
 afterEach(() => {
+  rs.restoreAllMocks();
   rs.useRealTimers();
   rs.unstubAllGlobals();
 });
@@ -1047,6 +1049,7 @@ test("anchors an edit-regenerate replay on the replacement human identity", asyn
 });
 
 test("drops the local turn anchor after a stream replay gap", async () => {
+  const warning = rs.spyOn(toast, "warning");
   const rows = seededHistoryRows();
   streamMockState.messages = checkpointMessages();
   const { rerender, result } = await renderSeededThread({
@@ -1062,6 +1065,7 @@ test("drops the local turn anchor after a stream replay gap", async () => {
   act(() => {
     streamMockState.onCustomEvent?.({ type: "stream_replay_gap" });
   });
+  expect(warning).not.toHaveBeenCalled();
   expect(visibleMessageIds(result.current.thread.messages)).toEqual([
     "earlier-answer",
     "old-human",
@@ -1201,6 +1205,7 @@ test("keeps history stable when the stream errors after the human was confirmed"
 
   // The stream errors; the error path invalidates history and the refreshed
   // canonical page keeps the turn exactly where the user saw it.
+  const errorToast = rs.spyOn(toast, "error");
   rows = [
     ...seededHistoryRows(),
     historyRow(5, "run-new", serverHuman),
@@ -1210,6 +1215,7 @@ test("keeps history stable when the stream errors after the human was confirmed"
     streamMockState.onError?.(new Error("stream broke"));
     streamMockState.isLoading = false;
   });
+  expect(errorToast).toHaveBeenCalledWith("stream broke");
   rerender();
   await flushFrames();
   expect(visibleMessageIds(result.current.thread.messages)).toEqual([

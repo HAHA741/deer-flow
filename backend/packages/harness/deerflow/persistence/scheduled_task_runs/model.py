@@ -20,6 +20,8 @@ class ScheduledTaskRunRow(Base):
     thread_id: Mapped[str] = mapped_column(String(64), index=True)
     run_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
     scheduled_for: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    extension_execution: Mapped[dict | None] = mapped_column(JSON, nullable=True)
+    business_result: Mapped[dict | None] = mapped_column(JSON, nullable=True)
     trigger: Mapped[str] = mapped_column(String(16))
     status: Mapped[str] = mapped_column(String(16), index=True)
     error: Mapped[str | None] = mapped_column(Text, nullable=True)

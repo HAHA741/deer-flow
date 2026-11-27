@@ -2375,70 +2375,75 @@ class TestChannelManager:
 
         _run(go())
 
-    def test_handle_feishu_chat_streams_multiple_outbound_updates(self, monkeypatch):
+    @pytest.mark.parametrize("finish_during_update", [False, True])
+    def test_feishu_chat_coalesces_card_updates_without_blocking_stream(self, monkeypatch, tmp_path, finish_during_update):
         from app.channels.manager import ChannelManager
 
         monkeypatch.setattr("app.channels.manager.STREAM_UPDATE_MIN_INTERVAL_SECONDS", 0.0)
 
         async def go():
             bus = MessageBus()
-            store = JsonChannelStore(path=Path(tempfile.mkdtemp()) / "store.json")
+            store = JsonChannelStore(path=tmp_path / "store.json")
             manager = ChannelManager(bus=bus, store=store)
-
-            outbound_received = []
+            outbound_received: list[OutboundMessage] = []
+            first_update_started = asyncio.Event()
+            release_first_update = asyncio.Event()
+            latest_update_started = asyncio.Event()
+            stream_ended = asyncio.Event()
+            first_paragraph = "Weekly report\n\n"
+            second_paragraph = "Total paid units: 631.\n\n"
+            last_section = "Sales by product: " + "x" * 120
+            full_text = first_paragraph + second_paragraph + last_section
 
             async def capture_outbound(msg):
                 outbound_received.append(msg)
+                if not msg.is_final:
+                    if first_update_started.is_set():
+                        latest_update_started.set()
+                    else:
+                        first_update_started.set()
+                        await release_first_update.wait()
 
             bus.subscribe_outbound(capture_outbound)
 
-            stream_events = [
-                _make_stream_part(
-                    "messages-tuple",
-                    [
-                        {"id": "ai-1", "content": "Hello", "type": "AIMessageChunk"},
-                        {"langgraph_node": "agent"},
-                    ],
-                ),
-                _make_stream_part(
-                    "messages-tuple",
-                    [
-                        {"id": "ai-1", "content": " world", "type": "AIMessageChunk"},
-                        {"langgraph_node": "agent"},
-                    ],
-                ),
-                _make_stream_part(
+            async def stream():
+                for text in ("Weekly", " report", "\n", "\n", second_paragraph, last_section):
+                    if text == second_paragraph:
+                        await first_update_started.wait()
+                    yield _make_stream_part(
+                        "messages-tuple",
+                        [{"id": "ai-1", "content": text, "type": "AIMessageChunk"}, {"langgraph_node": "agent"}],
+                    )
+                if not finish_during_update:
+                    release_first_update.set()
+                    await latest_update_started.wait()
+                yield _make_stream_part(
                     "values",
-                    {
-                        "messages": [
-                            {"type": "human", "content": "hi"},
-                            {"type": "ai", "content": "Hello world"},
-                        ],
-                        "artifacts": [],
-                    },
-                ),
-            ]
+                    {"messages": [{"type": "human", "content": "hi"}, {"type": "ai", "content": full_text}], "artifacts": []},
+                )
+                stream_ended.set()
 
             mock_client = _make_mock_langgraph_client()
-            mock_client.runs.stream = MagicMock(return_value=_make_async_iterator(stream_events))
+            mock_client.runs.stream = MagicMock(return_value=stream())
             manager._client = mock_client
-
             await manager.start()
-
-            inbound = InboundMessage(
-                channel_name="feishu",
-                chat_id="chat1",
-                user_id="user1",
-                text="hi",
-                thread_ts="om-source-1",
-            )
-            await bus.publish_inbound(inbound)
-            await _wait_for(lambda: len(outbound_received) >= 3)
-            await manager.stop()
+            try:
+                await bus.publish_inbound(InboundMessage(channel_name="feishu", chat_id="chat1", user_id="user1", text="hi", thread_ts="om-source-1"))
+                await asyncio.wait_for(stream_ended.wait(), timeout=5)
+                if finish_during_update:
+                    assert [msg.text for msg in outbound_received] == [first_paragraph + " ▉"]
+                    release_first_update.set()
+                await asyncio.wait_for(bus.join_inbound(), timeout=5)
+            finally:
+                release_first_update.set()
+                await manager.stop()
 
             mock_client.runs.stream.assert_called_once()
-            assert [msg.text for msg in outbound_received] == ["Hello ▉", "Hello world ▉", "Hello world"]
-            assert [msg.is_final for msg in outbound_received] == [False, False, True]
+            previews = [first_paragraph + " ▉"]
+            if not finish_during_update:
+                previews.append(full_text + " ▉")
+            assert [msg.text for msg in outbound_received] == [*previews, full_text.rstrip()]
+            assert [msg.is_final for msg in outbound_received] == [False] * len(previews) + [True]
             assert all(msg.thread_ts == "om-source-1" for msg in outbound_received)
 
         _run(go())
@@ -2513,19 +2518,20 @@ class TestChannelManager:
 
         _run(go())
 
-    def test_handle_feishu_streaming_marks_only_final_clarification_outbound(self, monkeypatch):
+    def test_handle_feishu_streaming_marks_only_final_clarification_outbound(self, tmp_path):
         from app.channels.manager import ChannelManager
-
-        monkeypatch.setattr("app.channels.manager.STREAM_UPDATE_MIN_INTERVAL_SECONDS", 0.0)
 
         async def go():
             bus = MessageBus()
-            store = JsonChannelStore(path=Path(tempfile.mkdtemp()) / "store.json")
+            store = JsonChannelStore(path=tmp_path / "store.json")
             manager = ChannelManager(bus=bus, store=store)
             outbound_received: list[OutboundMessage] = []
+            clarification_sent = asyncio.Event()
 
             async def capture_outbound(msg: OutboundMessage) -> None:
                 outbound_received.append(msg)
+                if not msg.is_final and msg.text == "Which environment? ▉":
+                    clarification_sent.set()
 
             bus.subscribe_outbound(capture_outbound)
             stream_events = [
@@ -2548,27 +2554,34 @@ class TestChannelManager:
                     },
                 ),
             ]
+
+            async def stream():
+                for event in stream_events:
+                    yield event
+                await clarification_sent.wait()
+
             mock_client = _make_mock_langgraph_client()
-            mock_client.runs.stream = MagicMock(return_value=_make_async_iterator(stream_events))
+            mock_client.runs.stream = MagicMock(return_value=stream())
             manager._client = mock_client
             await manager.start()
 
-            await bus.publish_inbound(
-                InboundMessage(
-                    channel_name="feishu",
-                    chat_id="chat1",
-                    user_id="user1",
-                    text="deploy",
-                    thread_ts="om-source-1",
+            try:
+                await bus.publish_inbound(
+                    InboundMessage(
+                        channel_name="feishu",
+                        chat_id="chat1",
+                        user_id="user1",
+                        text="deploy",
+                        thread_ts="om-source-1",
+                    )
                 )
-            )
-            await _wait_for(lambda: len(outbound_received) >= 2)
-            await manager.stop()
+                await asyncio.wait_for(bus.join_inbound(), timeout=5)
+            finally:
+                clarification_sent.set()
+                await manager.stop()
 
-            assert [msg.is_final for msg in outbound_received] == [False, False, True]
-            assert outbound_received[0].text == "Thinking ▉"
-            assert outbound_received[1].text == "Which environment? ▉"
-            assert outbound_received[2].text == "Which environment?"
+            assert [msg.is_final for msg in outbound_received] == [False, True]
+            assert [msg.text for msg in outbound_received] == ["Which environment? ▉", "Which environment?"]
             assert all(PENDING_CLARIFICATION_METADATA_KEY not in msg.metadata for msg in outbound_received[:-1])
             assert outbound_received[-1].metadata[PENDING_CLARIFICATION_METADATA_KEY] is True
 
@@ -2619,9 +2632,9 @@ class TestChannelManager:
             await _wait_for(lambda: any(m.is_final for m in outbound_received))
             await manager.stop()
 
-            # Should have at least one intermediate and one final message
             final_msgs = [m for m in outbound_received if m.is_final]
             assert len(final_msgs) == 1
+            assert final_msgs[0].text == "Partial"
             assert final_msgs[0].thread_ts == "om-source-1"
 
         _run(go())

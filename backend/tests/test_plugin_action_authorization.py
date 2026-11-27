@@ -153,6 +153,34 @@ def test_allowed_action_reaches_the_handler_once(plugin_app, monkeypatch):
     assert decision.principal.role == "user"
 
 
+def test_disconnect_while_reading_action_body_skips_the_handler(plugin_app):
+    http, calls, _ = plugin_app
+    _use_authorization(enabled=False)
+    scope = {
+        "type": "http",
+        "asgi": {"version": "3.0", "spec_version": "2.4"},
+        "http_version": "1.1",
+        "method": "POST",
+        "scheme": "http",
+        "path": ACTION_URL,
+        "query_string": b"",
+        "headers": [(b"content-type", b"application/json")],
+    }
+    incoming = iter([{"type": "http.request", "body": b'{"text":"hello"}', "more_body": True}])
+    outgoing = []
+
+    async def receive():
+        return next(incoming, {"type": "http.disconnect"})
+
+    async def send(event):
+        outgoing.append(event)
+
+    assert http.portal is not None
+    http.portal.call(http.app, scope, receive, send)
+    assert outgoing[0]["status"] == 204
+    assert calls == []
+
+
 def test_denied_action_returns_403_and_never_invokes_the_handler(plugin_app):
     http, calls, _ = plugin_app
     _use_authorization(roles={"user": {"plugin_actions": {"allow": []}}})

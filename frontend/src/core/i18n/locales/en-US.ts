@@ -1218,6 +1218,7 @@ export const enUS: Translations = {
       createdInChat: "Created in a chat",
       openChat: "Open chat",
       contextFresh: "Each run starts a new chat",
+      contextReport: "Each successful run saves a report in History",
       contextReuse: "Runs in an existing chat",
       copyTaskId: "Copy task ID",
       copied: "Copied",
@@ -1372,6 +1373,7 @@ export const enUS: Translations = {
       resumedNoTime: "Resumed",
       deleted: "Task deleted",
       trialStarted: "Trial run started",
+      trialCompleted: "Trial run completed",
       trialQueued: "Trial run queued; it starts when a slot is free",
       alreadyQueued:
         "A run is already waiting to start, so no extra trial was added",
@@ -1724,8 +1726,6 @@ export const enUS: Translations = {
     startConversation: "Start a conversation to see messages here",
     branchCreated: "Conversation branch created",
     branchFailed: "Failed to branch conversation.",
-    streamReplayGap:
-      "Some live updates expired. The conversation was restored from saved state.",
     streamServerError: (status) =>
       `The service is temporarily unavailable (HTTP ${status}). Please try again.`,
     outlineLabel: "Conversation outline",

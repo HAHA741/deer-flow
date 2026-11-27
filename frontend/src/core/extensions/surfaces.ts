@@ -29,6 +29,16 @@ export function mountSurface(
     controller = surface.mount(root, {
       ...context,
       signal: abort.signal,
+      setConversationDraft: context.setConversationDraft
+        ? (text) => {
+            if (!abort.signal.aborted) context.setConversationDraft!(text);
+          }
+        : undefined,
+      setConversationReady: context.setConversationReady
+        ? (ready) => {
+            if (!abort.signal.aborted) context.setConversationReady!(ready);
+          }
+        : undefined,
       requestBackend: context.requestBackend
         ? async (path, options) => {
             abort.signal.throwIfAborted();

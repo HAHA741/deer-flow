@@ -11,10 +11,18 @@ from datetime import UTC, datetime, timedelta
 from typing import Any, Literal
 from zoneinfo import ZoneInfo
 
+from deerflow_extension_api.plugins import ScheduledTaskFailure
 from sqlalchemy import select
 
 from app.channels.capabilities import supports_proactive_group_notifications, supports_proactive_notifications
 from app.channels.notification_groups import is_notification_group
+from app.scheduler.extension_tasks import (
+    enqueue_extension_notice,
+    execute_extension,
+    freeze_execution,
+    prepare_draft,
+    resolve_type,
+)
 from app.scheduler.notification_text import NOTIFICATION_LOCALES
 from deerflow.persistence.channel_connections.model import ChannelConnectionRow
 from deerflow.persistence.run.model import RunRow
@@ -222,6 +230,7 @@ class ScheduledTaskService:
         notification_repo=None,
         own_stop_available: bool | None = None,
         resolve_human_input_request: Callable[[RunRecord], Any] | None = None,
+        extensions=None,
     ) -> None:
         self._task_repo = task_repo
         self._task_run_repo = task_run_repo
@@ -243,6 +252,7 @@ class ScheduledTaskService:
         self._connection_repo = connection_repo
         self._notification_repo = notification_repo
         self._resolve_human_input_request = resolve_human_input_request
+        self._extensions = extensions
         # Whether scheduled runs get stop_scheduled_task (scheduler.tool_enabled).
         # Decides how a launch phrases the user's stop rule (stop_rule.launch_prompt).
         # None (production) reads the live config at each launch, the same source
@@ -277,6 +287,38 @@ class ScheduledTaskService:
         """Whether this process's poller is running (automatic runs fire here)."""
         return self._task is not None and not self._task.done()
 
+    def extension_type(self, namespace, name):
+        return resolve_type(self._extensions, namespace, name)
+
+    async def prepare_extension_task(
+        self,
+        *,
+        namespace,
+        name,
+        owner_id,
+        thread_id,
+        assistant_id,
+        run_id,
+        parameters,
+        clock,
+    ):
+        task_type = self.extension_type(namespace, name)
+        if task_type is None or not self.is_running:
+            raise ScheduledTaskFailure("SCHEDULE_UNAVAILABLE")
+        return await prepare_draft(
+            self._task_repo,
+            self._connection_repo,
+            task_type,
+            namespace=namespace,
+            owner_id=owner_id,
+            thread_id=thread_id,
+            assistant_id=assistant_id,
+            run_id=run_id,
+            parameters=parameters,
+            clock=clock,
+            now=datetime.now(UTC),
+        )
+
     def _install_finalization_observers(self) -> None:
         # Always installed: chat events need no outbox. The IM step checks the
         # outbox wiring at call time, so a detached outbox keeps chat events.
@@ -308,7 +350,16 @@ class ScheduledTaskService:
         if lifecycle:
             await self._record_chat_events(session, task, occurrence, lifecycle)
         if self._notification_repo is not None and self._connection_repo is not None:
-            await self._enqueue_notice(session, task, occurrence, events)
+            if getattr(task, "extension_task", None):
+                await enqueue_extension_notice(
+                    self._notification_repo,
+                    session,
+                    task,
+                    occurrence,
+                    now=_event_time(task, occurrence),
+                )
+            else:
+                await self._enqueue_notice(session, task, occurrence, events)
 
     async def _record_chat_events(self, session, task, occurrence, events: tuple[str, ...]) -> None:
         """Write one display-only event row per lifecycle event for the originating chat.
@@ -640,6 +691,17 @@ class ScheduledTaskService:
             return self._existing_active_result(active, execution_thread_id, trigger=trigger)
 
         task_run_id = f"task-run-{uuid.uuid4().hex}"
+        extension_execution = None
+        extension_fields = {}
+        if task.get("extension_task") is not None:
+            extension_execution, next_at = freeze_execution(task, trigger, now)
+            extension_fields = {
+                "extension_execution": extension_execution,
+                "next_extension_run_at": next_at,
+            }
+            if trigger == "scheduled":
+                identity = f"{task['id']}:{extension_execution['planned_at']}"
+                task_run_id = f"task-run-{hashlib.sha256(identity.encode()).hexdigest()[:48]}"
         try:
             await self._task_run_repo.create(
                 run_record_id=task_run_id,
@@ -654,6 +716,7 @@ class ScheduledTaskService:
                 expected_task_updated_at=task.get("updated_at") if trigger == "manual" else None,
                 expected_task_lease_owner=self._lease_owner if trigger == "scheduled" else None,
                 release_task_lease_status="enabled" if trigger == "scheduled" else None,
+                **extension_fields,
             )
         except ActiveScheduledRunConflict:
             active = await self._task_run_repo.get_active_run(task["id"])
@@ -694,6 +757,8 @@ class ScheduledTaskService:
             # later now, or start_run's idempotency key sees a different request.
             "scheduled_for": now,
         }
+        if extension_execution is not None:
+            queued["extension_execution"] = extension_execution
         return await self._attempt_queued_run(task, queued, now=now)
 
     async def _release_admission_lease(self, task: dict[str, Any], *, trigger: str) -> None:
@@ -759,6 +824,8 @@ class ScheduledTaskService:
         # process can reclaim the occurrence, so the lease owner alone cannot
         # distinguish the two attempts.
         claim_attempt = int(claimed["attempt_count"]) if claimed.get("attempt_count") is not None else None
+        if queued.get("extension_execution") is not None:
+            return await self._complete_extension_occurrence(task, queued, attempt=claim_attempt, now=now)
 
         # Track whether _launch_run has produced a live run. A bookkeeping
         # failure after launch must retain the non-terminal slot so a later
@@ -945,6 +1012,39 @@ class ScheduledTaskService:
                 "thread_id": execution_thread_id,
                 "error": str(exc),
             }
+
+    async def _complete_extension_occurrence(self, task, queued, *, attempt, now):
+        execution = queued["extension_execution"]
+        result = None
+        error = None
+        try:
+            task_type = self.extension_type(execution["namespace"], execution["type"])
+            if task_type is None:
+                raise ScheduledTaskFailure("SCHEDULE_EXTENSION_UNAVAILABLE")
+            async with asyncio.timeout(min(30, self._lease_seconds / 2)):
+                result = await execute_extension(task_type, queued["id"], execution)
+        except ScheduledTaskFailure as exc:
+            error = str(exc)[:256] or "REPORT_FAILED"
+        except Exception:
+            logger.exception("Extension occurrence %s failed", queued["id"])
+            error = "REPORT_FAILED"
+        committed = await self._task_run_repo.complete_extension_run(
+            task["id"],
+            queued["id"],
+            lease_owner=self._lease_owner,
+            attempt=attempt,
+            result=result,
+            error=error,
+            now=max(now, datetime.now(UTC)),
+        )
+        outcome = ("failed" if error else "completed") if committed else "queued"
+        return {
+            "outcome": outcome,
+            "task_run_id": queued["id"],
+            "run_id": None,
+            "thread_id": None,
+            "error": error if committed else None,
+        }
 
     async def _launch_provenance(self, task: dict[str, Any], queued: dict[str, Any], *, now: datetime) -> tuple[dict[str, Any], str | None]:
         """What the run thread shows about this launch, and its title.

@@ -80,6 +80,23 @@ describe("plugin-owned pages", () => {
     expect(pluginPageTitle(pages[0]!.surface, "zh-CN")).toBe("Library");
   });
 
+  test("an installed conversation surface opens the native new-chat route", async () => {
+    const assistant: PluginSurface = {
+      ...library,
+      slot: "conversation",
+      id: "assistant",
+    };
+    const importer = rs.fn(async () => ({
+      default: { ...entry.extension, surfaces: [assistant, library] },
+    }));
+    const [loaded] = await loadFrontendExtensions([entry], importer);
+    expect(loaded?.error).toBeUndefined();
+    expect(pluginPages([loaded!]).map(({ href }) => href)).toEqual([
+      "/workspace/extensions/community.bookmarks/assistant/chats/new",
+      "/workspace/extensions/community.bookmarks/library",
+    ]);
+  });
+
   test("invalid navigation is contained to its module", async () => {
     for (const surface of [
       { ...library, slot: "composer" },

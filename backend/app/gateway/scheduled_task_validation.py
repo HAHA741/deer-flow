@@ -336,6 +336,14 @@ async def validate_scheduled_task_update(
     other fields it means "unchanged", except ``assistant_id`` where it
     restores the default agent.
     """
+    if existing.get("extension_task"):
+        spec = fields.get("schedule_spec")
+        if set(fields) - {"title", "schedule_spec"} or ("schedule_spec" in fields and (not isinstance(spec, dict) or set(spec) != {"cron"} or not isinstance(spec["cron"], str) or not _daily_cron(spec["cron"]))):
+            raise scheduler_error(
+                422,
+                "SCHEDULE_FIELD_NOT_EDITABLE",
+                "Only the title and daily time can be edited",
+            )
     updates = {key: value for key, value in fields.items() if value is not None or key in CLEARABLE_FIELDS}
     if "assistant_id" in fields:
         updates["assistant_id"] = await assistant_resolver(fields["assistant_id"], user_id=user_id)
@@ -380,6 +388,11 @@ async def validate_scheduled_task_update(
     return updates
 
 
+def _daily_cron(value: str) -> bool:
+    fields = value.split()
+    return len(fields) == 5 and fields[2:] == ["*", "*", "*"] and all(part.isascii() and part.isdecimal() and len(part) <= 2 for part in fields[:2]) and int(fields[0]) < 60 and int(fields[1]) < 24
+
+
 def prepare_resume_updates(existing: dict[str, Any], renewal: dict[str, Any], *, used: int, now: datetime) -> dict[str, Any]:
     """Repository ``updates`` that resume a paused or finished task.
 
@@ -389,6 +402,8 @@ def prepare_resume_updates(existing: dict[str, Any], renewal: dict[str, Any], *,
     in the same request; the repository rejects a reactivation whose cap is
     still used up. The unmet streak is kept. An enabled task needs nothing.
     """
+    if existing.get("extension_task") and renewal:
+        raise scheduler_error(422, "SCHEDULE_FIELD_NOT_EDITABLE", "This task's execution limits are fixed")
     if existing.get("status") == "enabled":
         return {}
     renewal = {key: value for key, value in renewal.items() if key in {"max_runs", "end_at"}}

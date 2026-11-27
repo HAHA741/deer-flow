@@ -18,6 +18,83 @@ from deerflow.runtime.stream_bridge.memory import MemoryStreamBridge
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("has_partial", [False, True])
+async def test_channel_recovers_its_turn_after_live_stream_gap(monkeypatch, tmp_path, has_partial):
+    inbound = InboundMessage(channel_name="feishu", chat_id="chat-1", user_id="user-1", text="Write the report", metadata={"message_id": "message-1"})
+    message_id = ChannelManager._human_message_id(inbound)
+    question = {"id": f"{message_id}__user", "type": "human", "content": inbound.text}
+    first_snapshot = [question]
+    if has_partial:
+        first_snapshot.append({"type": "ai", "content": "Opening paragraph."})
+    record = RunRecord(
+        run_id="stream-run",
+        thread_id="thread-1",
+        assistant_id=None,
+        status=RunStatus.running,
+        on_disconnect=DisconnectMode.continue_,
+    )
+
+    class OverflowingBridge(MemoryStreamBridge):
+        async def subscribe(self, run_id, **kwargs):
+            async for entry in super().subscribe(run_id, **kwargs):
+                yield entry
+                # Evict an unread event after the real subscriber has read the initial values frame.
+                await self.publish(run_id, "updates", {"agent": "first"})
+                await self.publish(run_id, "updates", {"agent": "second"})
+
+    bridge = OverflowingBridge(queue_maxsize=1)
+
+    async def admit(*args, **kwargs):
+        await bridge.publish(record.run_id, "values", {"messages": first_snapshot})
+        return record
+
+    start_run = AsyncMock(side_effect=admit)
+    monkeypatch.setattr(thread_runs, "start_run", start_run)
+    app = make_authed_test_app()
+    app.include_router(thread_runs.router)
+    app.state.stream_bridge = bridge
+
+    async def get_run(run_id, **kwargs):
+        assert run_id == record.run_id
+        if app.state.run_manager.get.await_count >= 2:
+            record.status = RunStatus.success
+        return record
+
+    app.state.run_manager = SimpleNamespace(get=AsyncMock(side_effect=get_run))
+
+    @app.get("/api/threads/thread-1/state")
+    async def thread_state():
+        if record.status == RunStatus.running:
+            return {"values": {"messages": first_snapshot}}
+        # A later turn may already be visible in the thread head.
+        return {
+            "values": {
+                "messages": [
+                    question,
+                    {"type": "ai", "content": "Complete report."},
+                    {"type": "human", "id": "later", "content": "Another question"},
+                    {"type": "ai", "content": "A different reply."},
+                ]
+            }
+        }
+
+    bus = MessageBus()
+    manager = ChannelManager(bus=bus, store=JsonChannelStore(path=tmp_path / "channels.json"))
+    outbound = []
+
+    async def capture(message):
+        outbound.append(message)
+
+    bus.subscribe_outbound(capture)
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test/api") as http:
+        await manager._handle_streaming_chat(LangGraphClient(http), inbound, record.thread_id, "lead_agent", {}, {}, {"role": "user", "content": inbound.text, "id": message_id})
+
+    assert [message.text for message in outbound if message.is_final] == ["Complete report."]
+    assert app.state.run_manager.get.await_count == 2
+    start_run.assert_awaited_once()
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     "has_error, error_payload",
     [

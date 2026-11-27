@@ -1021,6 +1021,7 @@ export interface Translations {
       createdInChat: string;
       openChat: string;
       contextFresh: string;
+      contextReport: string;
       contextReuse: string;
       copyTaskId: string;
       copied: string;
@@ -1154,6 +1155,7 @@ export interface Translations {
       resumedNoTime: string;
       deleted: string;
       trialStarted: string;
+      trialCompleted: string;
       trialQueued: string;
       alreadyQueued: string;
     };
@@ -1444,7 +1446,6 @@ export interface Translations {
     startConversation: string;
     branchCreated: string;
     branchFailed: string;
-    streamReplayGap: string;
     streamServerError: (status: number) => string;
     outlineLabel: string;
     outlineAttachmentFallback: string;

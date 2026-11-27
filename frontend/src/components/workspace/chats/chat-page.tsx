@@ -40,6 +40,7 @@ import { Welcome } from "@/components/workspace/welcome";
 import { WorkspaceSidebarTrigger } from "@/components/workspace/workspace-sidebar-trigger";
 import { useAuth } from "@/core/auth/AuthProvider";
 import { hasPermission, PERMISSIONS } from "@/core/auth/permissions";
+import { pluginConversationPath } from "@/core/extensions/pages";
 import {
   useBrowserControlEnabled,
   useKnowledgeBaseEnabled,
@@ -80,7 +81,11 @@ import {
   selectContextUsage,
   threadTokenUsageToTokenUsage,
 } from "@/core/threads/token-usage";
-import { projectIdOfThread, textOfMessage } from "@/core/threads/utils";
+import {
+  pathOfThread,
+  projectIdOfThread,
+  textOfMessage,
+} from "@/core/threads/utils";
 import { env } from "@/env";
 import { cn } from "@/lib/utils";
 
@@ -89,7 +94,15 @@ import { useSpecificChatMode } from "./use-chat-mode";
 import { useMarkOpenThreadRead } from "./use-mark-open-thread-read";
 import { useThreadChat } from "./use-thread-chat";
 
-export default function ChatPage() {
+export default function ChatPage({
+  extensionConversation,
+}: {
+  extensionConversation?: {
+    namespace: string;
+    surfaceId: string;
+    ready: boolean;
+  };
+} = {}) {
   const { t, locale } = useI18n();
   const { user } = useAuth();
   const canStopStreaming = hasPermission(user, PERMISSIONS.RUNS_CANCEL);
@@ -98,6 +111,15 @@ export default function ChatPage() {
   const searchParams = useSearchParams();
   const { threadId, setThreadId, isNewThread, setIsNewThread, isMock } =
     useThreadChat();
+  const extensionNamespace = extensionConversation?.namespace;
+  const extensionSurfaceId = extensionConversation?.surfaceId;
+  const conversationPath = useCallback(
+    (id: string) =>
+      extensionNamespace && extensionSurfaceId
+        ? pluginConversationPath(extensionNamespace, extensionSurfaceId, id)
+        : pathOfThread(id),
+    [extensionNamespace, extensionSurfaceId],
+  );
   // Project-scoped new chat: `/workspace/chats/new?project={id}` assigns the
   // thread to the project on the FIRST submit — primarily via an explicit
   // `POST /api/threads` pre-create with `project_id`, with the run-request
@@ -106,7 +128,8 @@ export default function ChatPage() {
   // meaningful while the thread is still lazy (`isNewThread`); once
   // materialized the URL is replaced with the thread route and the param is
   // gone. Invalid ids are dropped by backend admission.
-  const projectParam = isNewThread ? searchParams.get("project") : null;
+  const projectParam =
+    isNewThread && !extensionConversation ? searchParams.get("project") : null;
   // `isNewThread` tracks whether the backend has the thread yet — gates the
   // SDK's history fetch (see issue #2746).  `isWelcomeMode` is the visual
   // welcome layout (centered input, hero, quick actions); we flip it to false
@@ -231,7 +254,7 @@ export default function ChatPage() {
     },
     onStart: (createdThreadId) => {
       // ! Important: Never use next.js router for navigation in this case, otherwise it will cause the thread to re-mount and lose all states. Use native history API instead.
-      history.replaceState(null, "", `/workspace/chats/${createdThreadId}`);
+      history.replaceState(null, "", conversationPath(createdThreadId));
       setThreadId(createdThreadId);
       setIsNewThread(false);
     },
@@ -268,9 +291,10 @@ export default function ChatPage() {
       !hasMoreHistory &&
       !hasThreadMessages
     ) {
-      router.replace("/workspace/chats/new");
+      router.replace(conversationPath("new"));
     }
   }, [
+    conversationPath,
     hasMoreHistory,
     hasThreadMessages,
     isHistoryLoading,
@@ -433,7 +457,7 @@ export default function ChatPage() {
         message.files.length === 0
       ) {
         if (isNewThread) {
-          history.replaceState(null, "", `/workspace/chats/${threadId}`);
+          history.replaceState(null, "", conversationPath(threadId));
           setThreadId(threadId);
           setIsNewThread(false);
         }
@@ -475,6 +499,7 @@ export default function ChatPage() {
       void sendPromise;
     },
     [
+      conversationPath,
       currentKnowledgeScopeSnapshot,
       sendMessage,
       threadId,
@@ -608,7 +633,9 @@ export default function ChatPage() {
     !hasPendingApproval;
 
   return (
-    <ThreadContext.Provider value={{ thread, isMock }}>
+    <ThreadContext.Provider
+      value={{ thread, isMock, reviewSchedulesInline: !!extensionConversation }}
+    >
       <SidecarProvider
         parentThreadId={threadId}
         context={settings.context}
@@ -822,9 +849,16 @@ export default function ChatPage() {
                           isWelcomeMode && "-translate-y-2 sm:-translate-y-4",
                         )}
                         isWelcomeMode={isWelcomeMode}
+                        showWelcomeSuggestions={!extensionConversation}
                         threadId={threadId}
                         projectId={projectParam ?? affiliatedProjectId}
-                        draftThreadId={isNewThread ? "new" : threadId}
+                        draftThreadId={
+                          isNewThread
+                            ? extensionConversation
+                              ? conversationPath("new")
+                              : "new"
+                            : threadId
+                        }
                         knowledgeScopeControl={
                           selectorVisible && knowledgeScope ? (
                             <KnowledgeScopeSelector
@@ -851,10 +885,14 @@ export default function ChatPage() {
                         extraHeader={
                           isWelcomeMode &&
                           !hasGoal &&
-                          !hasTodos && <Welcome mode={settings.context.mode} />
+                          !hasTodos &&
+                          !extensionConversation && (
+                            <Welcome mode={settings.context.mode} />
+                          )
                         }
                         disabled={
                           isMock ||
+                          extensionConversation?.ready === false ||
                           env.NEXT_PUBLIC_STATIC_WEBSITE_ONLY === "true" ||
                           isUploading ||
                           modelControl.busy ||
@@ -874,7 +912,7 @@ export default function ChatPage() {
                           history.replaceState(
                             null,
                             "",
-                            `/workspace/chats/${threadId}`,
+                            conversationPath(threadId),
                           );
                           setThreadId(threadId);
                           setIsNewThread(false);

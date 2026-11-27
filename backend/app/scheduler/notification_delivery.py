@@ -21,6 +21,7 @@ from typing import Any
 from app.channels.base import ChannelUnavailable
 from app.channels.capabilities import supports_proactive_group_notifications, supports_proactive_notifications
 from app.channels.notification_groups import is_notification_group
+from app.scheduler.extension_tasks import BUSINESS_EVENT, is_private_feishu
 from app.scheduler.notification_text import DEFAULT_NOTIFICATION_LOCALE, redact_egress_text, render_notification_text, wants_result_summary
 from deerflow.persistence.user.im_notifications import (
     DISABLED_BY_OWNER,
@@ -261,6 +262,11 @@ class NotificationDeliveryWorker:
                 ):
                     return True
                 continue
+            if delivery.get("event") == BUSINESS_EVENT:
+                binding_id = (delivery.get("payload") or {}).get("binding_id")
+                if row_owner == owner_user_id and binding_id and connection.get("id") == binding_id and connection.get("external_account_id") == target and is_private_feishu(connection):
+                    return True
+                continue
             if connection.get("provider") == provider and connection.get("external_account_id") == target and connection.get("status") == "connected":
                 return True
         return False
@@ -352,6 +358,7 @@ class NotificationDeliveryWorker:
     async def _deliver(self, delivery: dict[str, Any]) -> None:
         delivery_id = delivery["id"]
         provider = delivery.get("provider") or ""
+        business = delivery.get("event") == BUSINESS_EVENT
         target_type = (delivery.get("payload") or {}).get("target_type")
         if target_type not in (None, "group") or (target_type == "group" and not supports_proactive_group_notifications(provider)):
             await self._delivery_repo.mark_failed(delivery_id, claim_token=delivery.get("claim_token"), error="unsupported notification target type", terminal=True)
@@ -367,7 +374,15 @@ class NotificationDeliveryWorker:
                 terminal=True,
             )
             return
-        if self._resolve_connections is not None or target_type == "group":
+        if business and (provider != "feishu" or target_type is not None or self._resolve_notification_preferences is None):
+            await self._delivery_repo.mark_failed(
+                delivery_id,
+                claim_token=delivery.get("claim_token"),
+                error="could not verify business notification eligibility",
+                count_attempt=False,
+            )
+            return
+        if self._resolve_connections is not None or target_type == "group" or business:
             # Re-check the binding at delivery time, before anything else: a
             # target the owner has disconnected since enqueue must never
             # receive the push, however long the row waited, and it must not
@@ -385,7 +400,12 @@ class NotificationDeliveryWorker:
                 )
                 return
             if still_connected is None:
-                await self._delivery_repo.mark_failed(delivery_id, claim_token=delivery.get("claim_token"), error="could not verify the target's channel connection", count_attempt=False)
+                await self._delivery_repo.mark_failed(
+                    delivery_id,
+                    claim_token=delivery.get("claim_token"),
+                    error="could not verify the target's channel connection",
+                    count_attempt=False,
+                )
                 return
         if not await self._check_notification_preference(delivery):
             return
@@ -421,10 +441,22 @@ class NotificationDeliveryWorker:
             return
         try:
             send = channel.send_group_notification_for_owner if target_type == "group" else channel.send_notification_for_owner
+            if business:
+                message = (enriched.get("payload") or {}).get("text")
+                if not isinstance(message, str) or not message or len(message.encode()) > 12000:
+                    await self._delivery_repo.mark_failed(
+                        delivery_id,
+                        claim_token=delivery.get("claim_token"),
+                        error="invalid business notification",
+                        terminal=True,
+                    )
+                    return
+            else:
+                message = render_notification_text(enriched, default_locale=self._default_locale)
             await send(
                 owner_user_id=delivery.get("owner_user_id") or "",
                 target=delivery.get("target") or "",
-                text_markdown=render_notification_text(enriched, default_locale=self._default_locale),
+                text_markdown=message,
             )
         except ChannelUnavailable as exc:
             await self._delivery_repo.mark_failed(delivery_id, claim_token=delivery.get("claim_token"), error=str(exc), count_attempt=False)

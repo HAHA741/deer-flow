@@ -240,6 +240,7 @@ class _SchedulerCapability:
     _display: str = "text"
     # The browser timezone sent with this turn; only new tasks default to it.
     _client_timezone: str | None = None
+    _allow_extension_drafts: bool = False
 
     async def _require(self, permissions: frozenset[str], *, check_origin: bool = True) -> None:
         if not scheduler_tools_enabled(await asyncio.to_thread(get_config)):
@@ -285,6 +286,28 @@ class _SchedulerCapability:
     def _result(self, action: str, **values: Any) -> dict[str, Any]:
         return {"action": action, "display": self._display, **values}
 
+    async def prepare_extension_task(self, namespace, name, parameters, clock):
+        try:
+            if self.mode != "interactive" or not self._allow_extension_drafts:
+                raise scheduler_error(
+                    403,
+                    "interactive_run_required",
+                    "Use a signed-in interactive conversation",
+                )
+            await self._require(_MANAGE_PERMISSIONS["create"])
+            return await self._service.prepare_extension_task(
+                namespace=namespace,
+                name=name,
+                parameters=parameters,
+                clock=clock,
+                thread_id=self._origin_thread_id,
+                assistant_id=self._assistant_id,
+                owner_id=self._owner_id,
+                run_id=self._run_id,
+            )
+        except HTTPException as exc:
+            return tool_error_payload(exc)
+
     async def manage(self, *, action: str, request: dict[str, Any]) -> dict[str, Any]:
         try:
             if self.mode != "interactive":
@@ -307,6 +330,8 @@ class _SchedulerCapability:
                 return await self._list()
             task = await self._task(request.get("task_id"))
             if action == "note":
+                if task.get("extension_task"):
+                    raise scheduler_error(422, "SCHEDULE_FIELD_NOT_EDITABLE", "Only the title and daily time can be edited")
                 return await self._note(task, request.get("note"))
             if action == "trial":
                 return await self._trial(task)
@@ -585,4 +610,5 @@ async def prepare_scheduler_capability(
         _occurrence_id=occurrence_id,
         _display="card" if source in {AUTH_SOURCE_SESSION, AUTH_SOURCE_AUTH_DISABLED} else "text",
         _client_timezone=client_timezone if isinstance(client_timezone, str) and client_timezone else None,
+        _allow_extension_drafts=source == AUTH_SOURCE_SESSION,
     )

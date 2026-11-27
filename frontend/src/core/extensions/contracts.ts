@@ -8,7 +8,7 @@ import type { ExtensionDocumentation } from "./documentation";
 export type ExtensionSettings = Readonly<
   Record<string, boolean | number | string>
 >;
-export type SurfaceSlot = "page";
+export type SurfaceSlot = "page" | "conversation";
 export type ExtensionRequestOptions = Pick<
   RequestInit,
   "method" | "headers" | "body" | "signal"
@@ -27,6 +27,10 @@ export type SurfaceContext = {
   ) => Promise<Response>;
   /** Host resolves current thread ownership before navigating; unavailable on older hosts. */
   openConversation?: (threadId: string) => Promise<void>;
+  /** Available on conversation surfaces; only fills the host composer. */
+  setConversationDraft?: (text: string) => void;
+  /** Conversation surfaces can block new submissions until setup is ready. */
+  setConversationReady?: (ready: boolean) => void;
 };
 export type PluginSurface = {
   id: string;

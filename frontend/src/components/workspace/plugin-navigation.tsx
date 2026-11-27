@@ -11,7 +11,11 @@ import {
   SidebarMenuItem,
 } from "@/components/ui/sidebar";
 import { useFrontendExtensions } from "@/core/extensions/hooks";
-import { pluginPages, pluginPageTitle } from "@/core/extensions/pages";
+import {
+  pluginConversationPath,
+  pluginPages,
+  pluginPageTitle,
+} from "@/core/extensions/pages";
 import { extensionIcon } from "@/core/extensions/registry";
 import { useI18n } from "@/core/i18n/hooks";
 
@@ -27,14 +31,24 @@ export function PluginNavigation() {
     <SidebarGroup>
       <SidebarGroupLabel>{t.extensions.navigation}</SidebarGroupLabel>
       <SidebarMenu>
-        {pages.map(({ surface, href, icon }) => {
+        {pages.map(({ contribution, surface, href, icon }) => {
           const Icon = extensionIcon(icon);
           const title = pluginPageTitle(surface, locale);
           return (
             <SidebarMenuItem key={href}>
               <SidebarMenuButton
                 asChild
-                isActive={pathname === href}
+                isActive={
+                  pathname === href ||
+                  (surface.slot === "conversation" &&
+                    pathname.startsWith(
+                      pluginConversationPath(
+                        contribution.namespace,
+                        surface.id,
+                        "",
+                      ),
+                    ))
+                }
                 tooltip={title}
               >
                 <Link href={href}>

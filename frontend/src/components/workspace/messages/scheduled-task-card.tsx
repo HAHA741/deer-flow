@@ -233,6 +233,10 @@ export function ScheduledTaskCard({
         triggerGuard.current = false;
       },
       onSuccess: (outcome) => {
+        if (outcome.outcome === "completed") {
+          toast.success(st.feedback.trialCompleted);
+          return;
+        }
         if (outcome.outcome === "queued") {
           toast.info(
             outcome.existing

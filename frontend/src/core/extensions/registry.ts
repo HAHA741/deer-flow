@@ -150,7 +150,7 @@ export async function loadFrontendExtensions(
               typeof surface.id !== "string" ||
               !/^[a-z][a-z0-9-]{0,63}$/.test(surface.id) ||
               seen.has(surface.id) ||
-              surface.slot !== "page" ||
+              (surface.slot !== "page" && surface.slot !== "conversation") ||
               typeof surface.title !== "string" ||
               !surface.title.trim() ||
               typeof surface.mount !== "function"
@@ -159,7 +159,6 @@ export async function loadFrontendExtensions(
             if (surface.navigation !== undefined) {
               const nav = surface.navigation;
               if (
-                surface.slot !== "page" ||
                 !nav ||
                 typeof nav.label !== "string" ||
                 !nav.label.trim() ||

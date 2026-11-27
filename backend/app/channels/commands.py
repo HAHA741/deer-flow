@@ -89,3 +89,8 @@ def is_known_channel_command(text: str) -> bool:
     if not text.startswith("/"):
         return False
     return text.split(maxsplit=1)[0].lower() in KNOWN_CHANNEL_COMMANDS
+
+
+def is_new_conversation_command(text: str) -> bool:
+    """Match the argument-free conversation reset used by open groups."""
+    return text.rstrip().lower() == "/new"

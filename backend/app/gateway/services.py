@@ -1232,6 +1232,7 @@ _SERVER_OWNED_RUNTIME_CONTEXT_KEYS: frozenset[str] = (
             "is_internal",
             "authz_attributes",
             "channel_user_id",
+            "open_group_chat",
             "is_subagent",
             "agent_id",
             "__run_loop_detection_recorder",
@@ -1438,8 +1439,8 @@ def inject_authenticated_user_context(
     that persist user-scoped files should not rely only on ambient ContextVars.
     The value comes from server-side auth state, never from client context.
 
-    ``request_context.channel_user_id`` is the sole exception: it is honored
-    only after ``request.state.auth_source`` proves the caller is internal.
+    IM identity and group policy are honored from ``request_context`` only
+    after ``request.state.auth_source`` proves the caller is internal.
     Values copied through the free-form RunnableConfig are always cleared.
     """
 
@@ -1474,6 +1475,8 @@ def inject_authenticated_user_context(
         channel_user_id = request_context.get("channel_user_id")
         if channel_user_id is not None:
             runtime_context["channel_user_id"] = channel_user_id
+        if request_context.get("channel_name") == "feishu" and request_context.get("open_group_chat") is True:
+            runtime_context["open_group_chat"] = True
 
     user = getattr(request.state, "user", None)
     user_id = getattr(user, "id", None)

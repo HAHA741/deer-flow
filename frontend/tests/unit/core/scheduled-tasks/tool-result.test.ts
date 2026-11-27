@@ -2,9 +2,34 @@ import { describe, expect, it } from "@rstest/core";
 
 import {
   localTimeToIso,
+  parseExtensionDraftArtifact,
   parseScheduleToolResult,
   snapshotToTask,
 } from "@/core/scheduled-tasks/tool-result";
+
+describe("extension schedule draft cards", () => {
+  it("accepts a bounded draft reference and validates the daily time", () => {
+    const draft = {
+      id: "a".repeat(48),
+      title: "Daily SKU report",
+      time: "09:35",
+    };
+    expect(
+      parseExtensionDraftArtifact({ scheduled_extension_draft: draft }),
+    ).toEqual(draft);
+    expect(
+      parseExtensionDraftArtifact({
+        scheduled_extension_draft: { ...draft, time: "24:00" },
+      }),
+    ).toBeNull();
+    expect(
+      parseExtensionDraftArtifact({
+        scheduled_extension_draft: { ...draft, id: "../task" },
+      }),
+    ).toBeNull();
+    expect(parseExtensionDraftArtifact(JSON.stringify(draft))).toBeNull();
+  });
+});
 
 const view = {
   id: "task-2b559ac2af344c3f9e55b90391f7fb1a",

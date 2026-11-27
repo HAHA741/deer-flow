@@ -257,6 +257,14 @@ async def test_card_content_never_sends_a_markdown_image_feishu_cannot_resolve(t
     assert ("![" in rendered) is keeps_its_marker
 
 
+async def test_card_preserves_absolute_workspace_links_and_literal_code():
+    relative = "[周报](/workspace/extensions/doudian/overview?weekly=2026-11-26)"
+    malformed = "[周报](http:///workspace/extensions/doudian/overview?weekly=2026-11-26)"
+    absolute = "[周报](https://reports.example.com/workspace/extensions/doudian/overview?weekly=2026-11-26)"
+    rendered = json.loads(FeishuChannel._build_card_content(f"{relative}\n{malformed}\n{absolute}\n`{relative}`"))["elements"][0]["content"]
+    assert rendered == f"周报\n周报\n{absolute}\n`{relative}`"
+
+
 async def test_clarification_button_card_rewrites_an_image_in_the_question():
     """The button card is delivered as raw card JSON, so it needs the rewrite too."""
     request = ClarificationCardRequest(
